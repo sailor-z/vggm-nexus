@@ -1,0 +1,8 @@
+# Install PyTorch 2.13 built for your CUDA version first: https://pytorch.org/get-started/locally/
+torch>=2.13
+numpy>=1.26
+opencv-python-headless>=4.11
+safetensors>=0.8
+pyyaml>=6.0
+huggingface_hub>=1.24
+viser>=1.0.27,<1.1

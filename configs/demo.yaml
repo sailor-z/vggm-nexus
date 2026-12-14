@@ -1,0 +1,67 @@
+# The settings of demo_multiview.py and demo_4d.py. Give another file with --config; the options --num-frames,
+# --weights, --viewer (or --no-viewer), --port, --pyramid-chunk and --target-chunk override the values here. A setting
+# left out of a file takes the value shown here, the package's default.
+
+input:
+  num_frames: 16              # frames taken, evenly spaced, when the input has more (1 to 64)
+  resolution: 512             # frames are resized to as many 16 px patches as a 512 x 512 image (1,024), keeping
+                              # their aspect ratio; a multiple of 16
+
+model:
+  weights: null               # a local weights file, or a folder holding checkpoint-512-finetune.safetensors;
+                              # null: download checkpoint-512-finetune.safetensors from Hugging Face
+  # The architecture: the model is built from the values below. The released weights were trained with them and
+  # load only with them; another value stops the demos with a message naming it. decoder.source_fusion names the
+  # fusion that the weights were trained with. The decoder's point-to-patch tree (per root 1, 3 x 3 and 7 x 7
+  # nodes, a 3 x 3 pixel readout per leaf, a 15 x 15 pixel footprint) is fixed.
+  max_frames: 64              # most frames in one clip
+  backbone:                   # VGGT-Omega: alternating frame and inter-frame attention over DINOv3 ViT-L/16 patches
+    patch_size: 16            # pixels per patch side; image sides are multiples of it
+    width: 1024               # token width, of the patch encoder too
+    patch_encoder_depth: 24   # DINOv3 blocks
+    patch_encoder_heads: 16
+    storage_tokens: 4         # DINOv3's extra tokens, dropped after the patch encoder
+    depth: 24                 # frame / inter-frame block pairs
+    heads: 16
+    register_tokens: 16       # per frame, after its camera token
+    register_attention_blocks: [2, 6, 9, 14, 20]  # inter-frame blocks over camera and register tokens only
+    mlp_ratio: 4              # MLP width / token width, in the patch encoder and the block pairs
+    rope_base: 100            # base of the rotary position embedding's periods, in both
+    intermediate_layers: [4, 11, 17, 23]  # block pairs kept: all four build the pyramid, the last feeds the cameras
+  camera_head:                # cameras of every frame from the last kept layer's camera and register tokens
+    depth: 4
+    heads: 16
+    mlp_ratio: 4
+  pyramid:                    # each frame's four-level feature maps, which the decoder reads
+    channels: [256, 512, 1024, 1024]  # of the four levels' projections; multiples of 4
+    width: 256                # of the maps, and of every decoder layer; a multiple of 4
+    position_weight: 0.1      # weight of the sinusoidal position embedding added to each level
+    position_base: 100        # base of its frequencies
+  decoder:                    # each root's tree, attending at every level to the target frame's maps
+    blocks_per_stage: 4       # attention blocks per level
+    heads: 8
+    mlp_ratio: 4
+    condition_width: 256      # of the camera-pair condition that modulates the keys and values
+    position_weight: 0.1      # weight of the readout's sinusoidal position embedding of each leaf
+    position_base: 100        # base of its frequencies
+    source_fusion: source_sample  # what each node takes of the source frame's map of its level: source_sample,
+                              # a sample of the map (checkpoint-512-finetune); source_map_rcu, a sample
+                              # of the map after a residual unit of two 3 x 3 convolutions
+                              # (checkpoint-512-benchmark)
+
+decoding:
+  dense_stride: 7             # pixels between the roots of the dense decoding, 1 to 15; smaller is slower
+  ray_offset_threshold: 0.001 # camera-plane offsets shorter than this are set to zero (0: none)
+
+memory:                       # smaller values lower the peak GPU memory; other values change results at rounding level
+  pyramid_chunk: 8            # frames per feature-pyramid chunk
+  target_chunk: 64            # times of the 4D tracks, and frames of the per-frame 3D, decoded together
+  root_chunk: 2048            # roots per decoder call
+
+output:
+  confidence_quantile: 0.1    # points.ply and the multi-view viewer keep the valid points above this quantile of
+                              # the confidences
+
+viewer:
+  enabled: false              # open the interactive viewer once the results are saved
+  port: 8080                  # its port, on this machine only: http://localhost:8080

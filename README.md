@@ -52,6 +52,17 @@ python demo_4d.py --input examples/bike-packing --output outputs/bike-packing_be
 
 The viewer opens at http://localhost:8080. `--help` lists all options.
 
+## BibTeX
+
+```bibtex
+@article{vggmnexus2026,
+  title   = {VGGM-Nexus: Unified Visual Geometry-Grounded Model},
+  author  = {Zhao, Chen and Sucar, Edgar and Lai, Zihang and Insafutdinov, Eldar and Lan, Yushi and Vedaldi, Andrea},
+  journal = {arXiv preprint arXiv:2612.22103},
+  year    = {2026}
+}
+```
+
 ## Licence
 
 `vggm_nexus/backbone/aggregator.py`, `vggm_nexus/backbone/layers.py`, `vggm_nexus/backbone/vision_transformer.py`,

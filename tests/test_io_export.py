@@ -10,7 +10,7 @@ import torch
 from conftest import read_ply
 from vggm_nexus import Reconstruction
 from vggm_nexus.export import CONFIDENCE_QUANTILE, confident, save_reconstruction
-from vggm_nexus.io import load_input, model_size
+from vggm_nexus.io import load_input, model_size, resize_frames
 
 ARRAYS = {  # predictions.npz: name -> (shape for T=2, H=16, W=32, dtype)
     "images": ((2, 16, 32, 3), np.uint8),
@@ -96,6 +96,14 @@ def test_refuses_a_resolution_that_is_not_a_positive_multiple_of_16(tmp_path, re
 
 
 # Image folders
+
+
+def test_resize_frames_gives_the_model_input_of_the_frames(tmp_path):
+    """The frames of a clip that is already in memory become the images that load_input makes of the same files."""
+    frames = np.random.default_rng(0).integers(0, 256, (2, 90, 160, 3), dtype=np.uint8)
+    for index, frame in enumerate(frames):
+        cv2.imwrite(str(tmp_path / f"{index}.png"), cv2.cvtColor(frame, cv2.COLOR_RGB2BGR))
+    assert torch.equal(resize_frames(frames), load_input(tmp_path)[0])
 
 
 def test_folder_takes_evenly_spaced_frames_in_name_order_and_ignores_other_files(tmp_path):

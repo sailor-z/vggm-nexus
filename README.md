@@ -8,7 +8,7 @@ Project page: https://sailor-z.github.io/vggm-nexus/
 
 - [x] Inference code and demos
 - [x] Checkpoints
-- [ ] Evaluation code
+- [x] Evaluation code
 - [ ] Training code
 
 ## Installation
@@ -51,6 +51,44 @@ python demo_4d.py --input examples/bike-packing --output outputs/bike-packing_be
 ```
 
 The viewer opens at http://localhost:8080. `--help` lists all options.
+
+## Evaluation
+
+The evaluation uses the benchmark checkpoint (see [Checkpoints](#checkpoints)).
+
+### WorldTrack
+
+The data comes from [St4RTrack](https://github.com/HavenFeng/St4RTrack).
+
+```bash
+# Data
+pip install "gdown>=6.0"
+gdown --folder https://drive.google.com/drive/folders/1-JW88ru30irMYyFab_4YBQbGbd9tKpXV -O data/worldtrack
+
+# APD and EPE, over all tracks and over the dynamic ones
+python eval_worldtrack.py --data data/worldtrack
+```
+
+### TAPVid-3D
+
+The minival split is generated with the
+[official tools](https://github.com/google-deepmind/tapnet/tree/main/tapnet/tapvid3d), in an environment of their own.
+ADT also needs the original recordings (`ADT_RECORDINGS` below); the official instructions explain how to get them.
+
+```bash
+# Data
+conda create -n tapvid3d python=3.10 -y
+conda activate tapvid3d
+pip install "tapnet[tapvid3d_eval,tapvid3d_generation] @ git+https://github.com/google-deepmind/tapnet.git"
+tools=tapnet.tapvid3d.annotation_generation
+python -m $tools.generate_drivetrack --split=minival --output_dir=data/tapvid3d/drivetrack
+python -m $tools.generate_pstudio --split=minival --output_dir=data/tapvid3d/pstudio
+python -m $tools.generate_adt --split=minival --output_dir=data/tapvid3d/adt --adt_base_path=ADT_RECORDINGS
+
+# APD in camera coordinates, APD and L1 in world coordinates
+conda activate vggm-nexus
+python eval_tapvid3d.py --data data/tapvid3d
+```
 
 ## BibTeX
 

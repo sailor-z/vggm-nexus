@@ -1,5 +1,5 @@
-"""reconstruct(): the cameras, per-frame 3D and the first frame's 4D tracks of one clip. Needs PyTorch 2.13 and a CUDA
-GPU."""
+"""reconstruct(): the cameras, per-frame 3D and the first frame's 4D tracks of one clip; track_queries(): the 3D tracks
+of chosen pixels. Both need PyTorch 2.13 and a CUDA GPU."""
 from dataclasses import dataclass
 from numbers import Integral
 
@@ -103,6 +103,22 @@ def reconstruct(model: NexusModel, images: torch.Tensor, *, points: bool = True,
     if points:
         out["valid"] = torch.isfinite(out["points"]).all(-1) & (out["depth"] > 0)
     return Reconstruction(extrinsics=extrinsics, intrinsics=intrinsics, **out)
+
+
+def track_queries(model: NexusModel, images: torch.Tensor, sources: torch.Tensor,
+                  pixels: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """3D tracks of single pixels: query n is position pixels[n] (x, y) of frame sources[n] of the clip images
+    [T,3,H,W] (as for reconstruct(), but on any device). Returns (tracks [T,N,3], extrinsics [T,3,4]) on the CPU,
+    fp32: each query's point at every time in the first frame's camera, and the camera-from-first-camera [R|t] of
+    each frame."""
+    images = images.to(next(model.parameters()).device)
+    _check(model, images, FRAME_CHUNK, TARGET_CHUNK)
+    with torch.no_grad(), torch.autocast("cuda", enabled=False):
+        context = model.encode(images.float())
+        points = model.decoder.decode_queries(context.decoder, sources, pixels).cpu()
+    extrinsics = camera_from_reference(context.extrinsics)
+    rotation, translation = extrinsics[sources, :, :3], extrinsics[sources, :, 3]
+    return torch.einsum("nji,tnj->tni", rotation, points - translation), extrinsics
 
 
 def camera_from_reference(camera_from_world: torch.Tensor) -> torch.Tensor:

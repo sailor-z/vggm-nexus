@@ -46,6 +46,7 @@ CANDIDATE_OFFSETS = _candidate_offsets()
 # pixel is slot ROOT_SLOT.
 CANDIDATE_SLOTS = (CANDIDATE_OFFSETS[..., 1] + FOOTPRINT // 2) * FOOTPRINT + CANDIDATE_OFFSETS[..., 0] + FOOTPRINT // 2
 ROOT_SLOT = (FOOTPRINT // 2) * FOOTPRINT + FOOTPRINT // 2
+ROOT_CANDIDATE = LEAF_SIDE * SLOTS // 2  # row and column of the root's own pixel among the 21 x 21 candidates
 
 
 def node_xy(root_xy: torch.Tensor, stage: str) -> torch.Tensor:

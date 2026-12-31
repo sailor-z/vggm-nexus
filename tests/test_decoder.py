@@ -13,7 +13,7 @@ import vggm_nexus.decoder.attention as attention
 from conftest import deterministic_algorithms, needs_cuda
 from vggm_nexus import Decoder, NexusConfig
 from vggm_nexus.decoder import source_to_reference_camera
-from vggm_nexus.decoder.decoder import DENSE_STRIDE
+from vggm_nexus.decoder.decoder import DENSE_STRIDE, ROOT_CHUNK
 from vggm_nexus.decoder.geometry import (
     RAY_OFFSET_THRESHOLD, SURFACE_GATE, apply_slot_bias, merge_candidates, root_axis, slot_bias, threshold_ray_offsets,
 )
@@ -579,3 +579,31 @@ def test_every_parameter_gets_a_gradient(gpu_decoder, projection_loss):
     assert (head.weight.grad.flatten(1).abs().sum(1) > 0).all()  # every output row
     assert (head.bias.grad != 0).all()
     decoder.zero_grad(set_to_none=True)
+
+
+@needs_cuda
+@pytest.mark.parametrize("chunk", [ROOT_CHUNK, 1])
+def test_queries_are_the_roots_own_pixels_anchored_at_their_source_time(gpu_decoder, chunk):
+    """A query's point at time t is its pixel's, as the dense decoding gives it at a root (whose slot has no bias), with
+    the offset that the query has at its own time taken away: at that time it lies on the pixel's ray. Queries of
+    several source frames keep their order."""
+    frames = 3
+    context = make_context(gpu_decoder, frames)
+    sources, pixels = torch.tensor([2, 0, 2]), torch.tensor([[7.0, 7.0], [22.0, 22.0], [37.0, 7.0]])
+    points = gpu_decoder.decode_queries(context, sources, pixels, root_chunk=chunk)
+    assert points.shape == (frames, 3, 3) and points.dtype == torch.float32
+    for query, (source, (u, v)) in enumerate(zip(sources.tolist(), pixels.int().tolist())):
+        dense = gpu_decoder.decode_dense(context, source, range(frames), ray_offset_threshold=0)["points"][:, v, u]
+        ray = context.inverse_intrinsics[source] @ torch.tensor([u, v, 1.0], device="cuda")
+        plane = dense / dense[:, 2:]
+        torch.testing.assert_close(points[:, query], (plane - plane[source] + ray) * dense[:, 2:], rtol=2e-3, atol=2e-3)
+        torch.testing.assert_close(points[source, query] / points[source, query, 2], ray)
+
+
+@needs_cuda
+def test_queries_between_pixels(gpu_decoder):
+    """A query may lie between pixel centres: at its own time it is on the ray of exactly that position."""
+    context = make_context(gpu_decoder, 2)
+    points = gpu_decoder.decode_queries(context, torch.tensor([1]), torch.tensor([[10.25, 20.75]]))
+    ray = context.inverse_intrinsics[1] @ torch.tensor([10.25, 20.75, 1.0], device="cuda")
+    torch.testing.assert_close(points[1, 0] / points[1, 0, 2], ray)

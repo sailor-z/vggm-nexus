@@ -15,8 +15,8 @@ from vggm_nexus.decoder.geometry import (
     merge_candidates, projection_deviations, ray_points, root_axis, slot_bias, threshold_ray_offsets,
 )
 from vggm_nexus.decoder.tree import (
-    CANDIDATE_SLOTS, FOOTPRINT, LEAF_SIDE, NODE_OFFSETS, STAGE_SCALE, STAGES, UPSAMPLED_SIDES, PixelShuffleHead,
-    SourceMapFusion, SourceSampleFusion, candidate_uv, node_xy, sample_features,
+    CANDIDATE_SLOTS, FOOTPRINT, LEAF_SIDE, NODE_OFFSETS, ROOT_CANDIDATE, STAGE_SCALE, STAGES, UPSAMPLED_SIDES,
+    PixelShuffleHead, SourceMapFusion, SourceSampleFusion, candidate_uv, node_xy, sample_features,
 )
 
 TARGET_CHUNK = 64  # target frames decoded together: every time of the longest clip
@@ -163,6 +163,33 @@ class Decoder(nn.Module):
         require_varlen(device)
         with torch.autocast(device.type, enabled=False):
             return self._decode_chunks(context, frames, frames, target_chunk, root_chunk, *settings)
+
+    def decode_queries(self, context: DecoderContext, sources: torch.Tensor, pixels: torch.Tensor, *,
+                       root_chunk: int = ROOT_CHUNK) -> torch.Tensor:
+        """Single pixels at every time of the clip: query n is position pixels[n] (x, y) of frame sources[n]; pixels
+        [N,2] may lie between pixel centres. Each query is a root of its own and takes the root's own prediction. Its
+        camera-plane offset at its source time is subtracted from its offsets, so that its track starts on its pixel's
+        ray.
+
+        Returns points [T,N,3] in each query's source camera, in fp32.
+        """
+        device = context.frame_embeddings.device
+        require_varlen(device)
+        frames = context.frames
+        sources, pixels = sources.to(device), pixels.to(device, torch.float32)
+        points = pixels.new_empty(frames, len(pixels), 3)
+        with torch.autocast(device.type, enabled=False):
+            times = torch.arange(frames, device=device)
+            memories = self._target_memories(context, times)
+            pairs = self.camera_conditioner.build_pairs(context.frame_embeddings[None].expand(frames, -1, -1), times)
+            for source in sources.unique().tolist():
+                for queries in (sources == source).nonzero()[:, 0].split(max(1, root_chunk // frames)):
+                    out = self._decode_roots(context, torch.full_like(times, source), pixels[queries].repeat(frames, 1),
+                                             times.repeat_interleave(len(queries)), memories, pairs, threshold=0)
+                    offsets, depth, rays = (out[name][:, ROOT_CANDIDATE, ROOT_CANDIDATE].unflatten(0, (frames, -1))
+                                            for name in ("offsets", "depth", "rays"))
+                    points[:, queries] = ray_points(offsets - offsets[source], depth, rays)
+        return points
 
     def _decode_chunks(self, context, sources, targets, target_chunk, root_chunk, stride, threshold, gate):
         """Frame sources[k]'s pixels at time targets[k] for every k, target_chunk pairs at a time: points [K,H,W,3],

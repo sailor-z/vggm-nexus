@@ -15,12 +15,13 @@ dependencies = [
     "safetensors>=0.8",
     "pyyaml>=6.0",
     "huggingface_hub>=1.24",
+    "pillow>=10.0",
     "viser>=1.0.27,<1.1",
 ]
 
 [project.optional-dependencies]
 # What the tests import besides the dependencies above.
-test = ["pytest>=8.0", "Pillow>=10.0", "setuptools>=61"]
+test = ["pytest>=8.0", "setuptools>=61"]
 
 [project.urls]
 Homepage = "https://sailor-z.github.io/vggm-nexus/"

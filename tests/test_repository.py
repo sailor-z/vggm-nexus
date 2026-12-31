@@ -22,8 +22,9 @@ LICENCES = ROOT / "third_party_licenses"
 VGGT_OMEGA_LICENCE = LICENCES / "LICENSE-VGGT-Omega"
 
 SKIPPED_NAMES = {"__pycache__", "site-packages", "dist-packages"}  # caches and installed packages
-SKIPPED_TOP_FOLDERS = {"outputs"}  # the demos' results
+SKIPPED_TOP_FOLDERS = {"outputs", "data"}  # the demos' results and the evaluation data
 SCRIPTS = ("demo_multiview.py", "demo_4d.py")
+EVALUATIONS = ("eval_worldtrack.py", "eval_tapvid3d.py")
 SKIPPED_SUFFIXES = {".safetensors", ".pth", ".pyc"}  # weights and bytecode
 IMAGES = {".jpg", ".jpeg", ".png"}  # the examples: compressed bytes, not text
 # An absolute path below a home, user or scratch folder (/home/<name>/, /Users/<name>/, /scratch/<name>/), any case.
@@ -81,14 +82,14 @@ def code_blocks(language):
             if lang == language]
 
 
-def demo_commands():
-    """Each `python demo_multiview.py ...` or `python demo_4d.py ...` command of the README's shell code blocks, as
+def script_commands():
+    """Each `python <script> ...` command of the README's shell code blocks for the demo and evaluation scripts, as
     (script, argument list)."""
     commands = []
     for block in code_blocks("bash"):
         for line in block.replace("\\\n", " ").splitlines():
             tokens = shlex.split(line, comments=True)
-            for script in SCRIPTS:
+            for script in SCRIPTS + EVALUATIONS:
                 if script in tokens:
                     commands.append((script, tokens[tokens.index(script) + 1:]))
     return commands
@@ -262,7 +263,7 @@ def test_readme_commands_match_demo_help(script):
     known = set(re.findall(r"(?<![\w-])(--?[a-z][a-z-]*)", options))
     required = set(re.findall(r"--[a-z][a-z-]*", re.sub(r"\[[^\]]*\]", "", usage)))
     assert required == {"--input", "--output"}, required
-    commands = [argv for name, argv in demo_commands() if name == script]
+    commands = [argv for name, argv in script_commands() if name == script]
     assert commands, script
     parse_args = load_demo(script).parse_args
     for argv in commands:
@@ -275,6 +276,22 @@ def test_readme_commands_match_demo_help(script):
             parse_args(argv)
         except SystemExit:
             pytest.fail(f"{script} does not accept the README command {shlex.join(argv)}")
+
+
+@pytest.mark.parametrize("script", EVALUATIONS)
+def test_readme_evaluates_each_benchmark(script, monkeypatch):
+    """The README's command of each evaluation script is accepted and reads the folder that the README downloads the
+    benchmark's data to and the checkpoint that it downloads the weights to."""
+    module = load_demo(script)
+    seen = []
+    monkeypatch.setattr(module, "evaluate", lambda args, score_clip: seen.append(args))
+    commands = [argv for name, argv in script_commands() if name == script]
+    assert len(commands) == 1
+    module.main(commands[0])
+    blocks = "\n".join(code_blocks("bash"))
+    assert str(seen[0].data) in blocks.replace(shlex.join(["python", script, *commands[0]]), "")
+    folder, name = seen[0].weights.parts
+    assert f"{name} --local-dir {folder}" in blocks
 
 
 # Packaging
@@ -314,7 +331,8 @@ def test_plain_pytest_finds_the_package_and_the_test_dependencies():
                 imported |= {alias.name.split(".")[0] for alias in node.names}
             elif isinstance(node, ast.ImportFrom) and not node.level:
                 imported.add(node.module.split(".")[0])
-    third_party = imported - set(sys.stdlib_module_names) - {path.stem for path in tests} - {"vggm_nexus"}
+    own = {path.stem for path in [*tests, *ROOT.glob("*.py")]} | {"vggm_nexus"}
+    third_party = imported - set(sys.stdlib_module_names) - own
     assert {"pytest", "PIL", "torch"} <= third_party
     needed = {DISTRIBUTIONS.get(name, name).lower().replace("_", "-") for name in third_party}
     assert needed <= declared, needed - declared

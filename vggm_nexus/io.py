@@ -1,6 +1,6 @@
 """Reading a clip for the model: an image folder or a video, evenly spaced frames, resized to the model's size."""
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from numbers import Integral
 from pathlib import Path
 
@@ -61,17 +61,28 @@ def load_input(path: str | Path, num_frames: int = 16, *,
     if len(sizes) > 1:
         raise ValueError(f"{path}: the frames must all have the same size; found (height, width) {sorted(sizes)}")
     original = np.stack(frames)
-    height, width = model_size(*original.shape[1:3], resolution)
-    shrink = original.shape[1] >= height and original.shape[2] >= width
-    interpolation = cv2.INTER_AREA if shrink else cv2.INTER_LINEAR
-    resized = np.stack([cv2.resize(frame, (width, height), interpolation=interpolation) for frame in original])
-    images = (torch.from_numpy(resized).permute(0, 3, 1, 2).float() / 255.0).contiguous()
+    images = resize_frames(original, resolution)
+    height, width = images.shape[-2:]
     mapping = {
         "frame_indices": np.asarray(indices, np.int64),
         "original_size": np.asarray(original.shape[1:3], np.int64),
         "scale": np.array([width / original.shape[2], height / original.shape[1]], np.float64),
     }
     return images, original, mapping
+
+
+def resize_frames(frames: np.ndarray, resolution: int = IMAGE_BUDGET) -> torch.Tensor:
+    """Frames uint8 [T,H0,W0,3], RGB, as the model's input float32 [T,3,H,W] in [0, 1]: resized to model_size, area-
+    averaged when they shrink on both sides, else bilinear."""
+    height, width = model_size(*frames.shape[1:3], resolution)
+    shrink = frames.shape[1] >= height and frames.shape[2] >= width
+    interpolation = cv2.INTER_AREA if shrink else cv2.INTER_LINEAR
+    return to_images([cv2.resize(frame, (width, height), interpolation=interpolation) for frame in frames])
+
+
+def to_images(frames: Sequence[np.ndarray]) -> torch.Tensor:
+    """uint8 RGB frames [H,W,3] -> float32 [T,3,H,W] in [0, 1]."""
+    return (torch.from_numpy(np.stack(frames)).permute(0, 3, 1, 2).float() / 255.0).contiguous()
 
 
 def model_size(height: int, width: int, resolution: int = IMAGE_BUDGET) -> tuple[int, int]:

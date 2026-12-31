@@ -7,7 +7,7 @@ import pytest
 import torch
 
 from conftest import TINY, deterministic_algorithms, needs_cuda
-from vggm_nexus import NexusConfig, NexusModel, Reconstruction, reconstruct
+from vggm_nexus import NexusConfig, NexusModel, Reconstruction, reconstruct, track_queries
 from vggm_nexus.decoder.decoder import DENSE_STRIDE, ROOT_CHUNK
 from vggm_nexus.decoder.geometry import RAY_OFFSET_THRESHOLD, SURFACE_GATE
 FIELDS = {  # per-pixel output -> (trailing shape, dtype)
@@ -348,3 +348,19 @@ def test_refuses_a_model_that_is_not_on_a_cuda_gpu():
     if torch.cuda.is_available():
         with pytest.raises(ValueError, match="CUDA"):
             reconstruct(model, clip(2))
+
+
+@needs_cuda
+def test_query_tracks_are_in_the_first_camera(model):
+    """track_queries: each query's point at every time in the first frame's camera; at its source time it projects
+    onto its own pixel of its source frame."""
+    images = clip(3, seed=5)
+    sources, pixels = torch.tensor([0, 2, 1, 2]), torch.tensor([[3.0, 4.0], [20.5, 11.0], [40.0, 30.0], [0.0, 31.0]])
+    tracks, extrinsics = track_queries(model, images.cpu(), sources, pixels)
+    assert tracks.shape == (3, 4, 3) and tracks.device.type == extrinsics.device.type == "cpu"
+    out = reconstruct(model, images, points=False)
+    torch.testing.assert_close(extrinsics, out.extrinsics)
+    for query, source in enumerate(sources.tolist()):
+        uv, z = project(tracks[source, query][None, None], extrinsics[source], out.intrinsics[source])
+        assert z > 0
+        torch.testing.assert_close(uv[0, 0], pixels[query].double(), rtol=0, atol=1e-2)

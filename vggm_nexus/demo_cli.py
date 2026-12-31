@@ -137,7 +137,8 @@ def run(args, *, points: bool, tracks: bool) -> tuple[dict[str, np.ndarray], Dem
     try:
         rec = reconstruct(model, images.cuda(), points=points, tracks=tracks, pyramid_chunk=chosen.pyramid_chunk,
                           target_chunk=chosen.target_chunk, root_chunk=chosen.root_chunk,
-                          dense_stride=chosen.dense_stride, ray_offset_threshold=chosen.ray_offset_threshold)
+                          dense_stride=chosen.dense_stride, ray_offset_threshold=chosen.ray_offset_threshold,
+                          surface_gate=chosen.surface_gate)
     except torch.cuda.OutOfMemoryError:
         sys.exit(f"error: the GPU ran out of memory on {frames} frames of {width} x {height}. Take fewer frames "
                  "(--num-frames), or smaller chunks (--pyramid-chunk and --target-chunk, for example --pyramid-chunk 2 "

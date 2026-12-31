@@ -15,7 +15,7 @@ from vggm_nexus import Decoder, NexusConfig
 from vggm_nexus.decoder import source_to_reference_camera
 from vggm_nexus.decoder.decoder import DENSE_STRIDE
 from vggm_nexus.decoder.geometry import (
-    RAY_OFFSET_THRESHOLD, ConfidenceMerge, apply_slot_bias, root_axis, slot_bias, threshold_ray_offsets,
+    RAY_OFFSET_THRESHOLD, SURFACE_GATE, apply_slot_bias, merge_candidates, root_axis, slot_bias, threshold_ray_offsets,
 )
 from vggm_nexus.decoder.tree import CANDIDATE_OFFSETS, CANDIDATE_SLOTS
 
@@ -63,12 +63,12 @@ def test_default_chunks():
         assert (parameters["target_chunk"].default, parameters["root_chunk"].default) == (64, 2048), decode.__name__
 
 
-def test_default_stride_and_ray_offset_threshold():
-    """Roots every 7 px; offsets shorter than 0.001 are set to zero."""
+def test_default_decoding_settings():
+    """Roots every 15 px; offsets shorter than 0.001 are set to zero; candidates within 2 % are averaged."""
     for decode in (Decoder.decode_dense, Decoder.decode_dense_frames):
         parameters = inspect.signature(decode).parameters
-        defaults = parameters["stride"].default, parameters["ray_offset_threshold"].default
-        assert defaults == (DENSE_STRIDE, RAY_OFFSET_THRESHOLD) == (7, 0.001), decode.__name__
+        defaults = tuple(parameters[name].default for name in ("stride", "ray_offset_threshold", "surface_gate"))
+        assert defaults == (DENSE_STRIDE, RAY_OFFSET_THRESHOLD, SURFACE_GATE) == (15, 0.001, 0.02), decode.__name__
 
 
 def test_parameter_layout(decoder):
@@ -190,22 +190,24 @@ def test_decoding_without_varlen_attention_is_refused(decoder, monkeypatch):
         decoder.decode_dense(context, 0, [0, 1])
 
 
-def test_dense_roots_are_seven_pixels_apart():
-    """Roots every 7 px from pixel 0 (7 % 7), the last one clamped to the last pixel; their 15 px footprints cover
-    every pixel."""
-    assert DENSE_STRIDE == 7
-    assert root_axis(48, DENSE_STRIDE, "cpu").tolist() == [0, 7, 14, 21, 28, 35, 42, 47]
-    assert root_axis(32, DENSE_STRIDE, "cpu").tolist() == [0, 7, 14, 21, 28, 31]
-    assert len(root_axis(688, DENSE_STRIDE, "cpu")) * len(root_axis(384, DENSE_STRIDE, "cpu")) == 100 * 56
+def test_dense_footprints_lie_side_by_side():
+    """Roots every 15 px from pixel 7, the last one clamped to the last pixel; their 15 px footprints cover every
+    pixel, and only the last one overlaps its neighbour."""
+    assert DENSE_STRIDE == 15
+    assert root_axis(48, DENSE_STRIDE, "cpu").tolist() == [7, 22, 37, 47]
+    assert root_axis(32, DENSE_STRIDE, "cpu").tolist() == [7, 22, 31]
+    assert len(root_axis(688, DENSE_STRIDE, "cpu")) * len(root_axis(384, DENSE_STRIDE, "cpu")) == 46 * 26
     for size in range(1, 100):
         roots = root_axis(size, DENSE_STRIDE, "cpu")
         assert ((torch.arange(size)[:, None] - roots[None]).abs() <= 7).any(1).all(), size
 
 
 def test_roots_start_at_pixel_7_modulo_the_stride():
-    """Other strides: the first root is pixel 7 % stride (9: pixel 7; 5: pixel 2), as in the research code."""
+    """Other strides: the first root is pixel 7 % stride (9: pixel 7; 7: pixel 0; 5: pixel 2), as in the research
+    code."""
     assert root_axis(48, 9, "cpu").tolist() == [7, 16, 25, 34, 43, 47]
     assert root_axis(32, 9, "cpu").tolist() == [7, 16, 25, 31]
+    assert root_axis(48, 7, "cpu").tolist() == [0, 7, 14, 21, 28, 35, 42, 47]
     assert len(root_axis(688, 9, "cpu")) * len(root_axis(384, 9, "cpu")) == 77 * 43
     assert len(root_axis(688, 5, "cpu")) * len(root_axis(384, 5, "cpu")) == 138 * 78
 
@@ -237,29 +239,68 @@ def test_dense_outputs(gpu_decoder, frames, source, targets, height, width):
     assert (out["conf"] > 1).all()
 
 
+def merged_by_hand(candidates, bias, intrinsics, gate, height, width):
+    """The dense decoding's rule for one pair, pixel by pixel: every candidate moved by its slot's bias at its depth;
+    the most confident one (on ties the first), and the confidence-weighted mean of those within gate of it."""
+    points, confidence, uv, slots = candidates
+    z = points[:, 2]
+    points = torch.stack((points[:, 0] - bias[slots, 0] * z / intrinsics[0, 0],
+                          points[:, 1] - bias[slots, 1] * z / intrinsics[1, 1], z), -1)
+    out_points, out_confidence, averaged = torch.zeros(height, width, 3), torch.zeros(height, width), 0
+    for v in range(height):
+        for u in range(width):
+            here = ((uv[:, 0] == u) & (uv[:, 1] == v)).nonzero()[:, 0]
+            best = here[confidence[here].argmax()]
+            near = here[(points[here] - points[best]).norm(dim=-1) <= gate * points[best].norm()]
+            weights = confidence[near] / confidence[near].sum()
+            out_points[v, u] = (weights[:, None] * points[near]).sum(0)
+            out_confidence[v, u] = confidence[best]
+            averaged += len(near) > 1
+    return out_points, out_confidence, averaged
+
+
 @needs_cuda
-@pytest.mark.parametrize("source,targets", [(0, [0, 1, 2]), (1, [2, 0])])
-def test_each_pixel_is_moved_by_the_bias_of_its_slot_at_the_source_time(gpu_decoder, source, targets):
-    """decode_dense is the merge of every pair (source, target) moved by the slot bias measured on the source frame at
-    its own time, at every target; decode_dense_frames moves each frame by its own bias. Bit-equal in deterministic
-    mode."""
-    decoder = gpu_decoder
-    context = make_context(decoder, 3, seed=13)
-    intrinsics = context.intrinsics
-    with torch.no_grad(), deterministic_algorithms():
-        out = decoder.decode_dense(context, source, targets, target_chunk=1)
-        own = decoder._decode_pairs(context, [source], [source], 2048)
-        for index, target in enumerate(targets):
-            raw = decoder._decode_pairs(context, [source], [target], 2048)
-            moved = apply_slot_bias(raw["points"], raw["slots"], own["bias"], intrinsics[[source]])
-            assert torch.equal(out["points"][index:index + 1], moved), target
-            assert torch.equal(out["conf"][index:index + 1], raw["conf"]), target
-        frames = decoder.decode_dense_frames(context, [2, 0], target_chunk=1)
-        for index, frame in enumerate([2, 0]):
-            raw = decoder._decode_pairs(context, [frame], [frame], 2048)
-            moved = apply_slot_bias(raw["points"], raw["slots"], raw["bias"], intrinsics[[frame]])
-            assert torch.equal(frames["points"][index:index + 1], moved), frame
-    assert own["bias"].abs().sum() > 0 and (own["bias"][:, 112] == 0).all()
+@pytest.mark.parametrize("source,targets", [(0, [0, 1, 2]), (1, [2, 0]), (1, [0, 1])])
+@pytest.mark.parametrize("gate", [0.0, 0.02, 0.5])
+@pytest.mark.parametrize("chunks", [dict(target_chunk=1), dict(root_chunk=100)],
+                         ids=["one time per call", "calls that split and share times"])
+def test_each_pixel_averages_its_corrected_candidates(gpu_decoder, monkeypatch, source, targets, gate, chunks):
+    """decode_dense against its own decoder calls, merged by hand: at every target, each candidate is first moved by
+    its slot's bias, measured on the source frame at its own time, whether or not that time is asked for."""
+    context = make_context(gpu_decoder, 3, seed=13)  # 32 x 48 pixels: 48 roots per time at stride 7
+    height, width = context.image_size
+    times = [source] + [target for target in targets if target != source]  # the order of decoding
+    found = {time: [] for time in times}
+    calls = []
+    original = gpu_decoder._decode_roots
+
+    def spy(context, sources, root_xy, clips, *args):
+        out = original(context, sources, root_xy, clips, *args)
+        points = torch.cat((out["rays"][..., :2] + out["offsets"], torch.ones_like(out["depth"])), -1) * out["depth"]
+        pairs = clips + len(calls) if chunks.get("target_chunk") == 1 else clips
+        calls.append(len(clips))
+        uv, slots = out["uv"].long(), CANDIDATE_SLOTS.to(clips.device).expand(len(clips), -1, -1)
+        inside = ((uv >= 0) & (uv < uv.new_tensor([width, height]))).all(-1)
+        for index, time in enumerate(times):
+            keep = inside & (pairs == index)[:, None, None]
+            found[time].append([value[keep].cpu() for value in (points, out["conf"], uv, slots)])
+        return out
+    monkeypatch.setattr(gpu_decoder, "_decode_roots", spy)
+    with torch.no_grad():
+        out = gpu_decoder.decode_dense(context, source, targets, stride=7, surface_gate=gate, **chunks)
+    assert sum(calls) == 48 * len(times)  # each time decoded once
+    candidates = {time: [torch.cat(values) for values in zip(*parts)] for time, parts in found.items()}
+    intrinsics = context.intrinsics[source].cpu()
+    points, _, uv, slots = candidates[source]
+    projection = points @ intrinsics.T
+    deviation = projection[:, :2] / projection[:, 2:] - uv
+    bias = slot_bias(torch.zeros_like(slots), slots, deviation, count=1)[0]
+    assert bias.abs().sum() > 0
+    for index, target in enumerate(targets):
+        points, confidence, averaged = merged_by_hand(candidates[target], bias, intrinsics, gate, height, width)
+        torch.testing.assert_close(out["points"][index].cpu(), points, rtol=1e-4, atol=1e-4)
+        assert torch.equal(out["conf"][index].cpu(), confidence)
+        assert averaged > 0 if gate == 0.5 else True
 
 
 def test_ray_offset_threshold():
@@ -319,22 +360,26 @@ def test_a_threshold_above_every_offset_puts_the_points_on_their_rays(gpu_decode
         assert (off_ray - rays / rays[..., 2:]).abs().max() > 1e-3  # random weights: the default keeps offsets
 
 
-def test_merge_keeps_the_most_confident_candidate_and_marks_uncovered_pixels():
-    """Per pixel, every field of the candidate of largest confidence; ties keep the one added first (the earlier root,
-    then the earlier slot of the root), across calls too. Pixels that no candidate reaches are invalid (NaN)."""
-    merge = ConfidenceMerge(count=2, height=1, width=3, device=torch.device("cpu"))
-    # destination = pair * 3 + pixel; slots identify the candidates
-    merge.add(torch.tensor([0, 0, 1, 1, 3]), torch.arange(15.).reshape(5, 3), torch.tensor([2., 5., 4., 4., 1.]),
-              torch.tensor([10, 11, 12, 13, 14]))
-    merge.add(torch.tensor([1, 0, 3]), 100 + torch.arange(9.).reshape(3, 3), torch.tensor([4., 6., 1.]),
-              torch.tensor([20, 21, 22]))
-    out = merge.result()
-    assert set(out) == {"points", "conf", "valid", "slots"}
-    assert torch.equal(out["valid"], torch.tensor([[[True, True, False]], [[True, False, False]]]))
-    assert torch.equal(out["conf"][out["valid"]], torch.tensor([6., 4., 1.]))
-    assert torch.equal(out["points"][out["valid"]], torch.tensor([[103., 104., 105.], [6., 7., 8.], [12., 13., 14.]]))
-    assert torch.equal(out["slots"][out["valid"]], torch.tensor([21, 12, 14]))
-    assert torch.isnan(out["points"][~out["valid"]]).all() and torch.isnan(out["conf"][~out["valid"]]).all()
+def test_merge_averages_the_candidates_on_the_surface_of_the_most_confident_one():
+    """Per pixel, the confidence-weighted mean of the candidates whose distance to the most confident one is at most
+    gate times that one's distance from the camera; the confidence is the most confident one's."""
+    destination = torch.tensor([4, 4, 4, 4, 7])
+    points = torch.tensor([[0., 0., 10.1], [0., 0., 10.], [0.19, 0., 10.], [0., 0., 10.3], [1., 2., 3.]])
+    confidence = torch.tensor([1., 4., 3., 3.9, 2.])
+    pixels, merged, best = merge_candidates(destination, points, confidence, 0.02)
+    assert pixels.tolist() == [4, 7] and best.tolist() == [4., 2.]
+    # 10.3 is 3 % away from 10, though within 2 % of 10.1; (0.19, 0, 10) is 1.9 % away sideways
+    torch.testing.assert_close(merged, torch.tensor([[0.57 / 8, 0., 10 + 0.1 / 8], [1., 2., 3.]]))
+
+
+def test_merge_with_gate_zero_keeps_the_most_confident_candidate():
+    """gate 0: the point of the candidate of largest confidence as it is; ties keep the first one (the earlier root,
+    then the earlier slot of the root)."""
+    points = torch.arange(15.).reshape(5, 3)
+    pixels, merged, best = merge_candidates(torch.tensor([3, 0, 0, 3, 3]), points, torch.tensor([4., 2., 5., 4., 1.]),
+                                            0.0)
+    assert pixels.tolist() == [0, 3] and best.tolist() == [5., 4.]
+    assert torch.equal(merged, points[[2, 0]])
 
 
 def test_slot_bias_is_the_lower_median_per_slot_less_the_root_slots():
@@ -359,15 +404,12 @@ def test_slot_bias_is_the_lower_median_per_slot_less_the_root_slots():
 
 
 def test_slot_bias_moves_points_sideways_in_their_camera_at_their_depth():
-    """A point of slot k moves by -bias[k] * z / f along x and y of its camera: its projection moves by -bias[k] px."""
-    points = torch.tensor([[[[1., 2., 4.], [0., 0., 2.]]]])
-    slots = torch.tensor([[[112, 0]]])
-    bias = torch.zeros(1, 225, 2)
-    bias[0, 0] = torch.tensor([3., -6.])
-    intrinsics = torch.tensor([[[2., 0., 1.], [0., 3., 1.], [0., 0., 1.]]])
-    out = apply_slot_bias(points, slots, bias, intrinsics)
-    assert torch.equal(out[0, 0, 0], points[0, 0, 0])
-    assert torch.equal(out[0, 0, 1], torch.tensor([-3., 4., 2.]))
+    """A point moves by minus its bias times z / f along x and y of its camera: its projection moves by minus its
+    bias."""
+    points = torch.tensor([[1., 2., 4.], [0., 0., 2.]])
+    bias = torch.tensor([[0., 0.], [3., -6.]])
+    intrinsics = torch.tensor([[2., 0., 1.], [0., 3., 1.], [0., 0., 1.]]).expand(2, 3, 3)
+    assert torch.equal(apply_slot_bias(points, bias, intrinsics), torch.tensor([[1., 2., 4.], [-3., 4., 2.]]))
 
 
 def test_source_to_reference_camera():
@@ -482,8 +524,10 @@ def test_refuses_bad_chunks(decoder, chunk):
 
 @pytest.mark.parametrize("options", [dict(stride=0), dict(stride=16), dict(stride=9.5), dict(stride=True),
                                      dict(ray_offset_threshold=-1e-3), dict(ray_offset_threshold=float("nan")),
-                                     dict(ray_offset_threshold=float("inf")), dict(ray_offset_threshold=True)])
-def test_refuses_a_bad_stride_or_threshold(decoder, options):
+                                     dict(ray_offset_threshold=float("inf")), dict(ray_offset_threshold=True),
+                                     dict(surface_gate=-0.01), dict(surface_gate=float("nan")),
+                                     dict(surface_gate=True)])
+def test_refuses_bad_decoding_settings(decoder, options):
     context = make_context(decoder, 1)
     name = next(iter(options))
     for decode in (lambda: decoder.decode_dense(context, 0, [0], **options),

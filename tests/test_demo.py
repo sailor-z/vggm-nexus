@@ -314,7 +314,7 @@ def test_the_settings_reach_every_step(demo_on_a_reported_gpu, script, monkeypat
     demo = demo_on_a_reported_gpu
     config = tmp_path / "custom.yaml"
     config.write_text("input: {num_frames: 2, resolution: 256}\nmodel: {weights: my.safetensors}\n"
-                      "decoding: {dense_stride: 5, ray_offset_threshold: 0.002}\n"
+                      "decoding: {dense_stride: 5, ray_offset_threshold: 0.002, surface_gate: 0.01}\n"
                       "memory: {pyramid_chunk: 2, target_chunk: 4, root_chunk: 512}\n"
                       "output: {confidence_quantile: 0.25}\nviewer: {enabled: true, port: 9000}\n")
     calls = {}
@@ -358,7 +358,7 @@ def test_the_settings_reach_every_step(demo_on_a_reported_gpu, script, monkeypat
     assert calls["load_weights"] == (Path("my.safetensors"), dict(device="cuda", config=NexusConfig()))
     passes = dict(points=script == "demo_multiview.py", tracks=script == "demo_4d.py")
     assert calls["reconstruct"] == dict(**passes, pyramid_chunk=2, target_chunk=4, root_chunk=512, dense_stride=5,
-                                        ray_offset_threshold=0.002)
+                                        ray_offset_threshold=0.002, surface_gate=0.01)
     assert calls["save_reconstruction"] == 0.25
     viewer = dict(port=9000, host="127.0.0.1")
     if script == "demo_multiview.py":

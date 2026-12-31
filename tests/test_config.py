@@ -11,7 +11,7 @@ import yaml
 
 from vggm_nexus.config import ARCHITECTURE, NexusConfig
 from vggm_nexus.decoder.decoder import DENSE_STRIDE, ROOT_CHUNK, TARGET_CHUNK
-from vggm_nexus.decoder.geometry import RAY_OFFSET_THRESHOLD
+from vggm_nexus.decoder.geometry import RAY_OFFSET_THRESHOLD, SURFACE_GATE
 from vggm_nexus.demo_config import SETTINGS, DemoConfig, load_demo_config
 from vggm_nexus.export import CONFIDENCE_QUANTILE
 from vggm_nexus.io import IMAGE_BUDGET
@@ -86,7 +86,8 @@ def test_shipped_config_holds_the_package_defaults():
     config = load_demo_config(SHIPPED)
     assert config == DemoConfig()
     assert (config.num_frames, config.resolution, config.weights) == (16, IMAGE_BUDGET, None) and IMAGE_BUDGET == 512
-    assert (config.dense_stride, config.ray_offset_threshold) == (DENSE_STRIDE, RAY_OFFSET_THRESHOLD) == (7, 0.001)
+    assert (config.dense_stride, config.ray_offset_threshold) == (DENSE_STRIDE, RAY_OFFSET_THRESHOLD) == (15, 0.001)
+    assert config.surface_gate == SURFACE_GATE == 0.02
     assert (config.pyramid_chunk, config.target_chunk, config.root_chunk) == (FRAME_CHUNK, TARGET_CHUNK,
                                                                             ROOT_CHUNK) == (8, 64, 2048)
     assert config.confidence_quantile == CONFIDENCE_QUANTILE == 0.1
@@ -126,13 +127,13 @@ def test_values_are_read_with_their_types(tmp_path):
     config = load_demo_config(write(tmp_path, (
         "input: {num_frames: 64, resolution: 256}\n"
         "model: {weights: weights/nexus.safetensors}\n"
-        "decoding: {dense_stride: 15, ray_offset_threshold: 0}\n"
+        "decoding: {dense_stride: 9, ray_offset_threshold: 0, surface_gate: 0}\n"
         "memory: {pyramid_chunk: 1, target_chunk: 2, root_chunk: 3}\n"
         "output: {confidence_quantile: 0}\n"
         "viewer: {enabled: true, port: 9000}\n")))
     assert config == DemoConfig(num_frames=64, resolution=256, weights=Path("weights/nexus.safetensors"),
-                                dense_stride=15, ray_offset_threshold=0.0, pyramid_chunk=1, target_chunk=2,
-                                root_chunk=3, confidence_quantile=0.0, viewer=True, port=9000)
+                                dense_stride=9, ray_offset_threshold=0.0, surface_gate=0.0, pyramid_chunk=1,
+                                target_chunk=2, root_chunk=3, confidence_quantile=0.0, viewer=True, port=9000)
     assert isinstance(config.ray_offset_threshold, float) and isinstance(config.confidence_quantile, float)
 
 
@@ -186,6 +187,7 @@ BAD_VALUES = [
     ("model.weights", [5, True, ["a"]]),
     ("decoding.dense_stride", [0, 16, 9.5, True]),
     ("decoding.ray_offset_threshold", [-0.001, math.nan, math.inf, True, "0.001", None]),
+    ("decoding.surface_gate", [-0.02, math.nan, math.inf, True, "0.02", None]),
     ("memory.pyramid_chunk", [0, -1, 1.5, True]),
     ("memory.target_chunk", [0, 2.0]),
     ("memory.root_chunk", [0, False]),

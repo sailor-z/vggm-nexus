@@ -1,5 +1,5 @@
-"""Dense roots, the dynamic-depth-and-offset point model, the ray-offset threshold, the largest-confidence merge and
-the per-slot bias.
+"""Dense roots, the dynamic-depth-and-offset point model, the ray-offset threshold, the per-slot bias and the merge of
+a pixel's candidates.
 
 A candidate at pixel (u, v) of the source frame predicts, for one target time, a depth d and a camera-plane offset
 (dx, dy) from the pixel's ray r = K^-1 (u, v, 1). Its point in the source camera is d * (r_x + dx, r_y + dy, 1).
@@ -15,6 +15,7 @@ import torch
 from vggm_nexus.decoder.tree import FOOTPRINT, ROOT_SLOT
 
 RAY_OFFSET_THRESHOLD = 0.001  # offset pairs shorter than this (normalised camera-plane units) are set to zero
+SURFACE_GATE = 0.02  # a pixel's candidates within this fraction of the most confident one's distance are averaged
 SLOTS = FOOTPRINT * FOOTPRINT  # footprint slots per root
 
 
@@ -65,35 +66,22 @@ def confidence_winners(destination: torch.Tensor, confidence: torch.Tensor):
     return pixels, winners
 
 
-class ConfidenceMerge:
-    """Per pixel of `count` decoded (source, target) pairs, the candidate of largest confidence, with its slot.
+def merge_candidates(destination: torch.Tensor, points: torch.Tensor, confidence: torch.Tensor, gate: float):
+    """One point per pixel from candidates with pixels destination [N], points [N,3] in the source camera and
+    confidences [N] (positive): (pixels [P], points [P,3], confidences [P]).
 
-    Candidates are added in root order; ties keep the candidate added first. Pixels that no candidate reaches are
-    invalid (points and confidence NaN).
-    """
-
-    def __init__(self, count: int, height: int, width: int, device: torch.device) -> None:
-        self.shape = (count, height, width)
-        size = count * height * width
-        self.conf = torch.full((size,), -float("inf"), dtype=torch.float32, device=device)
-        self.points = torch.full((size, 3), float("nan"), dtype=torch.float32, device=device)
-        self.slots = torch.zeros(size, dtype=torch.int64, device=device)
-
-    def add(self, destination, points, conf, slots) -> None:
-        """destination [N]: pair * H * W + v * W + u of each candidate; points [N,3]; conf [N] (finite); slots [N]."""
-        pixels, winners = confidence_winners(destination, conf)
-        better = conf[winners] > self.conf[pixels]
-        pixels, winners = pixels[better], winners[better]
-        self.conf[pixels] = conf[winners]
-        self.points[pixels] = points[winners]
-        self.slots[pixels] = slots[winners]
-
-    def result(self) -> dict[str, torch.Tensor]:
-        valid = torch.isfinite(self.conf)
-        return {"points": self.points.reshape(*self.shape, 3),
-                "conf": torch.where(valid, self.conf, float("nan")).reshape(self.shape),
-                "valid": valid.reshape(self.shape),
-                "slots": self.slots.reshape(self.shape)}
+    The candidate of largest confidence (on ties the first) gives the pixel's confidence. The pixel's point is the
+    confidence-weighted mean of the candidates on its surface: those within gate times its distance from the camera.
+    gate 0 keeps its own point. Candidates on another surface, at an object's outline, are left out."""
+    pixels, winners = confidence_winners(destination, confidence)
+    best = points[winners]
+    group = torch.searchsorted(pixels, destination)
+    from_best = points - best[group]
+    weights = confidence * (from_best.norm(dim=-1) <= gate * best.norm(dim=-1)[group])
+    total = weights.new_zeros(len(pixels)).index_add(0, group, weights)
+    # Summed as differences from the most confident candidate: a pixel with no other one keeps it exactly.
+    merged = best.index_add(0, group, from_best * (weights / total[group])[:, None])
+    return pixels, merged, confidence[winners]
 
 
 def projection_deviations(points, uv, intrinsics):
@@ -123,15 +111,11 @@ def slot_bias(pairs: torch.Tensor, slots: torch.Tensor, deviation: torch.Tensor,
     return medians - medians[:, ROOT_SLOT:ROOT_SLOT + 1]
 
 
-def apply_slot_bias(points, slots, bias, intrinsics):
-    """Move points [K,H,W,3] in their source camera by minus their slot's bias at their depth: x - b_x * z / f_x,
-    y - b_y * z / f_y. slots [K,H,W]; bias [K,SLOTS,2] and intrinsics [K,3,3], those of each item's source."""
-    count = points.shape[0]
-    moved = torch.gather(bias, 1, slots.reshape(count, -1, 1).expand(-1, -1, 2)).reshape(*slots.shape, 2)
-    z = points[..., 2]
-    x = points[..., 0] - moved[..., 0] * z / intrinsics[:, 0, 0, None, None]
-    y = points[..., 1] - moved[..., 1] * z / intrinsics[:, 1, 1, None, None]
-    return torch.stack((x, y, z), -1)
+def apply_slot_bias(points, bias, intrinsics):
+    """Move points [N,3] in their source camera by minus their slots' biases [N,2] (px) at their depths:
+    x - b_x * z / f_x, y - b_y * z / f_y. intrinsics [N,3,3]: their sources'."""
+    x, y, z = points.unbind(-1)
+    return torch.stack((x - bias[:, 0] * z / intrinsics[:, 0, 0], y - bias[:, 1] * z / intrinsics[:, 1, 1], z), -1)
 
 
 def inverse_intrinsics(intrinsics: torch.Tensor) -> torch.Tensor:

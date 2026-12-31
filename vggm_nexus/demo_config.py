@@ -12,7 +12,7 @@ import yaml
 
 from vggm_nexus.config import ARCHITECTURE, NexusConfig
 from vggm_nexus.decoder.decoder import DENSE_STRIDE, ROOT_CHUNK, TARGET_CHUNK
-from vggm_nexus.decoder.geometry import RAY_OFFSET_THRESHOLD
+from vggm_nexus.decoder.geometry import RAY_OFFSET_THRESHOLD, SURFACE_GATE
 from vggm_nexus.decoder.tree import FOOTPRINT
 from vggm_nexus.export import CONFIDENCE_QUANTILE
 from vggm_nexus.io import IMAGE_BUDGET
@@ -26,6 +26,7 @@ SETTINGS = {
     "model.weights": "weights",
     "decoding.dense_stride": "dense_stride",
     "decoding.ray_offset_threshold": "ray_offset_threshold",
+    "decoding.surface_gate": "surface_gate",
     "memory.pyramid_chunk": "pyramid_chunk",
     "memory.target_chunk": "target_chunk",
     "memory.root_chunk": "root_chunk",
@@ -72,7 +73,7 @@ class DemoConfig:
     resolution [input.resolution]: the side of the square image of the model input's patch count (io.model_size);
     weights [model.weights]: a local weights file or a folder holding it, or None to download it;
     architecture [model.*, the rest of the model section]: the model's architecture (NexusConfig);
-    dense_stride, ray_offset_threshold [decoding.*]: reconstruct()'s dense decoding;
+    dense_stride, ray_offset_threshold, surface_gate [decoding.*]: reconstruct()'s dense decoding;
     pyramid_chunk, target_chunk, root_chunk [memory.*]: reconstruct()'s chunk sizes;
     confidence_quantile [output.confidence_quantile]: points.ply's and the multi-view viewer's confidence filter
         (confident());
@@ -85,6 +86,7 @@ class DemoConfig:
     architecture: NexusConfig = NexusConfig()
     dense_stride: int = DENSE_STRIDE
     ray_offset_threshold: float = RAY_OFFSET_THRESHOLD
+    surface_gate: float = SURFACE_GATE
     pyramid_chunk: int = FRAME_CHUNK
     target_chunk: int = TARGET_CHUNK
     root_chunk: int = ROOT_CHUNK
@@ -104,7 +106,8 @@ class DemoConfig:
                 raise ValueError(f"{NAMES['weights']} must be a file path or null, got {self.weights!r}")
             object.__setattr__(self, "weights", Path(self.weights))
         self._integer("dense_stride", f"an integer from 1 to {FOOTPRINT} pixels", 1, FOOTPRINT)
-        self._number("ray_offset_threshold", "a finite number of at least 0", lambda value: value >= 0)
+        for name in ("ray_offset_threshold", "surface_gate"):
+            self._number(name, "a finite number of at least 0", lambda value: value >= 0)
         for name in ("pyramid_chunk", "target_chunk", "root_chunk"):
             self._integer(name, "a positive integer", 1)
         self._number("confidence_quantile", "a number from 0 to below 1", lambda value: 0 <= value < 1)

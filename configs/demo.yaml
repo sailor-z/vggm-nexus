@@ -50,8 +50,10 @@ model:
                               # (checkpoint-512-benchmark)
 
 decoding:
-  dense_stride: 7             # pixels between the roots of the dense decoding, 1 to 15; smaller is slower
+  dense_stride: 15            # pixels between the decoded 15 x 15 px patches, 1 to 15: speed against smoothness.
   ray_offset_threshold: 0.001 # camera-plane offsets shorter than this are set to zero (0: none)
+  surface_gate: 0.02          # a pixel's predictions within this fraction of the distance of the most confident one
+                              # are averaged (0: the most confident one alone)
 
 memory:                       # smaller values lower the peak GPU memory; other values change results at rounding level
   pyramid_chunk: 8            # frames per feature-pyramid chunk

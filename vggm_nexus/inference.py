@@ -8,7 +8,7 @@ import torch
 from vggm_nexus.decoder import source_to_reference_camera
 from vggm_nexus.decoder.attention import require_varlen
 from vggm_nexus.decoder.decoder import DENSE_STRIDE, ROOT_CHUNK, TARGET_CHUNK, _positive, _stride, _threshold
-from vggm_nexus.decoder.geometry import RAY_OFFSET_THRESHOLD
+from vggm_nexus.decoder.geometry import RAY_OFFSET_THRESHOLD, SURFACE_GATE
 from vggm_nexus.model import NexusModel
 from vggm_nexus.pyramid import FRAME_CHUNK
 
@@ -48,7 +48,8 @@ class Reconstruction:
 
 def reconstruct(model: NexusModel, images: torch.Tensor, *, points: bool = True, tracks: bool = True,
                 pyramid_chunk: int = FRAME_CHUNK, target_chunk: int = TARGET_CHUNK, root_chunk: int = ROOT_CHUNK,
-                dense_stride: int = DENSE_STRIDE, ray_offset_threshold: float = RAY_OFFSET_THRESHOLD) -> Reconstruction:
+                dense_stride: int = DENSE_STRIDE, ray_offset_threshold: float = RAY_OFFSET_THRESHOLD,
+                surface_gate: float = SURFACE_GATE) -> Reconstruction:
     """Reconstruct one clip: images [T,3,H,W], float RGB in [0, 1] on the model's CUDA device, 1 to 64 frames, sides
     multiples of 16 (the preprocessing's output). Needs PyTorch 2.13 (torch.nn.attention.varlen) and a CUDA GPU.
 
@@ -56,12 +57,14 @@ def reconstruct(model: NexusModel, images: torch.Tensor, *, points: bool = True,
     (Decoder.decode_dense): with points, every frame's pixels at their own time (the per-frame 3D, a multi-view
     reconstruction); with tracks, the first frame's pixels at every time (the 4D tracks). Leave out the one you do not
     need (demo_multiview.py asks for points, demo_4d.py for tracks); the other's fields are then None. Every point
-    comes from roots every dense_stride pixels (1 to 15, default 7), the most confident of each pixel's candidates,
-    corrected by its slot's bias, with camera-plane offsets shorter than ray_offset_threshold set to zero. The feature
-    pyramid is built pyramid_chunk frames at a time; the tracks' times, and the frames of the per-frame 3D, are decoded
-    target_chunk at a time, several to a decoder call of up to root_chunk roots. Smaller chunks lower the peak GPU
-    memory. Chunk sizes change the batch sizes of the GPU kernels, so other values change the outputs at rounding level
-    (and, where two candidates' confidences are that close, which one a pixel keeps).
+    comes from roots every dense_stride pixels (1 to 15, default 15): the mean of the pixel's candidates within
+    surface_gate (default 0.02, a fraction of the distance from the camera) of the most confident one, weighted by
+    confidence; with surface_gate 0 the most confident one alone. The candidates are corrected by their slots' biases,
+    with camera-plane offsets shorter than ray_offset_threshold set to zero. The feature pyramid is built
+    pyramid_chunk frames at a time; the tracks' times, and the frames of the per-frame 3D, are decoded target_chunk at
+    a time, several to a decoder call of up to root_chunk roots. Smaller chunks lower the peak GPU memory. Chunk sizes
+    change the batch sizes of the GPU kernels, so other values change the outputs at rounding level (and, where two
+    candidates' confidences are that close, which of them counts as the most confident).
 
     Precision: the backbone runs under bf16 autocast; the feature pyramid, the camera head, the decoder's per-clip
     context, its merge and all coordinate conversions run in fp32; the decoder's attention blocks (varlen attention)
@@ -71,7 +74,9 @@ def reconstruct(model: NexusModel, images: torch.Tensor, *, points: bool = True,
         raise ValueError("reconstruct needs points or tracks (or both): there is nothing to decode")
     _check(model, images, pyramid_chunk, target_chunk)
     decoding = dict(target_chunk=target_chunk, root_chunk=_positive(root_chunk, "root_chunk"),
-                    stride=_stride(dense_stride), ray_offset_threshold=_threshold(ray_offset_threshold))
+                    stride=_stride(dense_stride),
+                    ray_offset_threshold=_threshold(ray_offset_threshold, "ray_offset_threshold"),
+                    surface_gate=_threshold(surface_gate, "surface_gate"))
     frames, _, height, width = images.shape
     every = list(range(frames))
     out = dict.fromkeys(("points", "depth", "confidence", "valid", "tracks", "tracks_confidence", "tracks_valid"))

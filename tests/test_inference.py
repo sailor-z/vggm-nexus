@@ -9,7 +9,7 @@ import torch
 from conftest import TINY, deterministic_algorithms, needs_cuda
 from vggm_nexus import NexusConfig, NexusModel, Reconstruction, reconstruct
 from vggm_nexus.decoder.decoder import DENSE_STRIDE, ROOT_CHUNK
-from vggm_nexus.decoder.geometry import RAY_OFFSET_THRESHOLD
+from vggm_nexus.decoder.geometry import RAY_OFFSET_THRESHOLD, SURFACE_GATE
 FIELDS = {  # per-pixel output -> (trailing shape, dtype)
     "points": ((3,), torch.float32),
     "depth": ((), torch.float32),
@@ -121,8 +121,9 @@ def test_refuses_to_leave_out_both_passes():
 
 def test_default_decoding_settings():
     parameters = inspect.signature(reconstruct).parameters
-    defaults = tuple(parameters[name].default for name in ("root_chunk", "dense_stride", "ray_offset_threshold"))
-    assert defaults == (ROOT_CHUNK, DENSE_STRIDE, RAY_OFFSET_THRESHOLD) == (2048, 7, 0.001)
+    defaults = tuple(parameters[name].default for name in ("root_chunk", "dense_stride", "ray_offset_threshold",
+                                                                "surface_gate"))
+    assert defaults == (ROOT_CHUNK, DENSE_STRIDE, RAY_OFFSET_THRESHOLD, SURFACE_GATE) == (2048, 15, 0.001, 0.02)
 
 
 @needs_cuda
@@ -135,8 +136,9 @@ def test_decoding_settings_reach_both_passes(model, monkeypatch):
             calls.append((_name, kwargs))
             return _original(*args, **kwargs)
         monkeypatch.setattr(model.decoder, name, spy)
-    reconstruct(model, clip(2, seed=6), target_chunk=3, root_chunk=300, dense_stride=5, ray_offset_threshold=0.002)
-    expected = dict(target_chunk=3, root_chunk=300, stride=5, ray_offset_threshold=0.002)
+    reconstruct(model, clip(2, seed=6), target_chunk=3, root_chunk=300, dense_stride=5, ray_offset_threshold=0.002,
+                surface_gate=0.01)
+    expected = dict(target_chunk=3, root_chunk=300, stride=5, ray_offset_threshold=0.002, surface_gate=0.01)
     assert calls == [("decode_dense", expected), ("decode_dense_frames", expected)]
 
 
@@ -179,17 +181,17 @@ def test_chunk_options_do_not_change_the_cameras_or_the_valid_pixels(chunk_runs,
     """What chunk sizes leave unchanged. Their values change: other chunk sizes change the batch sizes of the GPU
     kernels (the pyramid's convolutions, the decoder's products and attention), so the 4D tracks and the per-frame 3D
     change at rounding level, and where two candidates' confidences are that close a pixel may keep the other one.
-    tracks_valid may change only where a track projects onto the image border or moved to another candidate."""
+    tracks_valid may change only where the track's own change carries its projection across the image border."""
     whole, chunked = chunk_runs[0], chunk_runs[1][index]
     assert torch.equal(chunked.extrinsics, whole.extrinsics) and torch.equal(chunked.intrinsics, whole.intrinsics)
     assert torch.equal(chunked.valid, whole.valid)
-    scale = whole.depth.median()
-    moved = (chunked.tracks - whole.tracks).abs().amax(-1) > 1e-4 * scale
     for time in range(CHUNK_FRAMES):
         changed = chunked.tracks_valid[time] != whole.tracks_valid[time]
-        uv, _ = project(whole.tracks[time], whole.extrinsics[time], whole.intrinsics[time])
+        uv, chunked_uv = (project(run.tracks[time], whole.extrinsics[time], whole.intrinsics[time])[0]
+                          for run in (whole, chunked))
         border = torch.stack((uv[..., 0], WIDTH - 1 - uv[..., 0], uv[..., 1], HEIGHT - 1 - uv[..., 1])).abs().amin(0)
-        assert ((border[changed] < 1e-3) | moved[time][changed]).all(), time
+        shift = (chunked_uv - uv).norm(dim=-1)
+        assert (border[changed] <= shift[changed] + 1e-3).all(), time
 
 
 @needs_cuda
@@ -311,7 +313,8 @@ def test_refuses_bad_chunk_options(model, options):
 @needs_cuda
 @pytest.mark.parametrize("options, name", [(dict(root_chunk=0), "root_chunk"), (dict(dense_stride=16), "stride"),
                                            (dict(dense_stride=2.5), "stride"),
-                                           (dict(ray_offset_threshold=-1.0), "ray_offset_threshold")])
+                                           (dict(ray_offset_threshold=-1.0), "ray_offset_threshold"),
+                                           (dict(surface_gate=-1.0), "surface_gate")])
 def test_refuses_bad_decoding_settings(model, options, name):
     with pytest.raises(ValueError, match=name):
         reconstruct(model, clip(2), **options)

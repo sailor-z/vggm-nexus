@@ -7,8 +7,9 @@ import torch
 
 import eval_tapvid3d
 import eval_worldtrack
-from vggm_nexus import NexusConfig, NexusModel, evaluation
+from vggm_nexus import NexusModel, evaluation
 from vggm_nexus.io import model_size
+from vggm_nexus.weights import ARCHITECTURES
 
 HEIGHT, WIDTH = 36, 64
 INTRINSICS = np.array([50.0, 60.0, 32.0, 18.0])  # fx, fy, cx, cy
@@ -83,11 +84,11 @@ def test_median_scale():
 def test_the_model_is_built_for_either_checkpoint(tmp_path):
     from safetensors.torch import save_file
 
-    for fusion in ("source_sample", "source_map_rcu"):
+    for config in ARCHITECTURES.values():
         with torch.device("meta"):
-            names = NexusModel(NexusConfig(source_fusion=fusion)).state_dict()
-        save_file({name: torch.zeros(1) for name in names}, tmp_path / f"{fusion}.safetensors")
-        assert evaluation.trained_config(tmp_path / f"{fusion}.safetensors") == NexusConfig(source_fusion=fusion)
+            names = NexusModel(config).state_dict()
+        save_file({name: torch.zeros(1) for name in names}, tmp_path / "weights.safetensors")
+        assert evaluation.trained_config(tmp_path / "weights.safetensors") == config
 
 
 def test_means_leave_out_the_clips_without_a_score():

@@ -1,6 +1,7 @@
-"""configs/demo.yaml and its reader (vggm_nexus.demo_config): the shipped file writes out every setting at the
-package's defaults, the model architecture included, a setting left out takes its default, and unknown names or values
-out of range are refused with the setting's name. CPU only."""
+"""configs/demo.yaml, configs/benchmark.yaml and their reader (vggm_nexus.demo_config): demo.yaml writes out every
+setting at the package's defaults, the model architecture included, benchmark.yaml the benchmark checkpoint's decoder;
+a setting left out takes its default, and unknown names or values out of range are refused with the setting's name. CPU
+only."""
 import dataclasses
 import math
 import re
@@ -16,11 +17,13 @@ from vggm_nexus.demo_config import SETTINGS, DemoConfig, load_demo_config
 from vggm_nexus.export import CONFIDENCE_QUANTILE
 from vggm_nexus.io import IMAGE_BUDGET
 from vggm_nexus.pyramid import FRAME_CHUNK
+from vggm_nexus.weights import ARCHITECTURES, BENCHMARK_FILE, WEIGHTS_FILE
 
 ROOT = Path(__file__).resolve().parents[1]
 SHIPPED = ROOT / "configs" / "demo.yaml"
+BENCHMARK = ROOT / "configs" / "benchmark.yaml"
 
-# The architecture of the released weights, as the modules held it before it became settings.
+# The architecture of the fine-tuned checkpoint.
 RELEASED_ARCHITECTURE = {
     "model.max_frames": 64,
     "model.backbone.patch_size": 16,
@@ -42,13 +45,22 @@ RELEASED_ARCHITECTURE = {
     "model.pyramid.width": 256,
     "model.pyramid.position_weight": 0.1,
     "model.pyramid.position_base": 100,
-    "model.decoder.blocks_per_stage": 4,
+    "model.decoder.decoder_depth": {"T4": 4, "T3": 8, "T2": 4, "T1": 4},
+    "model.decoder.attention_dim": {"T4": 256, "T3": 512, "T2": 512, "T1": 512},
+    "model.decoder.target_token_px": {"T4": 16, "T3": 8, "T2": 8, "T1": 8},
     "model.decoder.heads": 8,
     "model.decoder.mlp_ratio": 4,
     "model.decoder.condition_width": 256,
     "model.decoder.position_weight": 0.1,
     "model.decoder.position_base": 100,
     "model.decoder.source_fusion": "source_sample",
+}
+# What the benchmark checkpoint's architecture has in their place.
+BENCHMARK_DECODER = {
+    "model.decoder.decoder_depth": {"T4": 4, "T3": 4, "T2": 4, "T1": 4},
+    "model.decoder.attention_dim": {"T4": 256, "T3": 256, "T2": 256, "T1": 256},
+    "model.decoder.target_token_px": {"T4": 16, "T3": 8, "T2": 4, "T1": 4},
+    "model.decoder.source_fusion": "source_map_rcu",
 }
 SOURCE_FUSIONS = ("source_sample", "source_map_rcu")  # the decoder's two source fusions; weights are of one of them
 
@@ -66,19 +78,13 @@ def nested(name, value):
     return value
 
 
-def flat_names(data, prefix=""):
-    """The dotted names of the values a loaded YAML mapping holds: mappings are sections, anything else a value."""
-    names = []
+def flat(data, prefix=""):
+    """Dotted name -> value of what a loaded YAML mapping holds: mappings are sections, but those that are a setting's
+    value (one number per decoder stage)."""
+    values = {}
     for key, value in data.items():
-        names += flat_names(value, f"{prefix}{key}.") if isinstance(value, dict) else [f"{prefix}{key}"]
-    return names
-
-
-def flat_values(data):
-    """The values a loaded YAML mapping holds, in the order of flat_names."""
-    values = []
-    for value in data.values():
-        values += flat_values(value) if isinstance(value, dict) else [value]
+        name = f"{prefix}{key}"
+        values |= flat(value, f"{name}.") if isinstance(value, dict) and name not in ARCHITECTURE else {name: value}
     return values
 
 
@@ -96,18 +102,26 @@ def test_shipped_config_holds_the_package_defaults():
 
 
 def test_the_architecture_is_the_released_models():
-    """NexusConfig() and the shipped file hold the architecture of the released weights."""
+    """NexusConfig() and the shipped file hold the architecture of the fine-tuned checkpoint."""
     config = NexusConfig()
+    assert ARCHITECTURES[WEIGHTS_FILE] == config
     assert {name: getattr(config, field) for name, field in ARCHITECTURE.items()} == RELEASED_ARCHITECTURE
     assert list(ARCHITECTURE) == list(RELEASED_ARCHITECTURE)  # the shipped file's order
-    data = yaml.safe_load(SHIPPED.read_text())
-    written = {name: value for name, value in zip(flat_names(data), flat_values(data)) if name in ARCHITECTURE}
+    written = flat(yaml.safe_load(SHIPPED.read_text()))
     assert {name: tuple(value) if isinstance(value, list) else value
-            for name, value in written.items()} == RELEASED_ARCHITECTURE
+            for name, value in written.items() if name in ARCHITECTURE} == RELEASED_ARCHITECTURE
+
+
+def test_the_benchmark_settings_are_the_benchmark_checkpoints_decoder():
+    """configs/benchmark.yaml sets the decoder settings that the benchmark checkpoint was trained with, and no other."""
+    assert flat(yaml.safe_load(BENCHMARK.read_text())) == BENCHMARK_DECODER
+    architecture = NexusConfig(**{ARCHITECTURE[name]: value for name, value in BENCHMARK_DECODER.items()})
+    assert load_demo_config(BENCHMARK) == DemoConfig(architecture=architecture)
+    assert ARCHITECTURES[BENCHMARK_FILE] == architecture
 
 
 def test_shipped_config_writes_out_every_setting_once():
-    written = flat_names(yaml.safe_load(SHIPPED.read_text()))
+    written = flat(yaml.safe_load(SHIPPED.read_text()))
     assert sorted(written) == sorted([*SETTINGS, *ARCHITECTURE])
     assert sorted(SETTINGS.values()) == sorted(field.name for field in dataclasses.fields(DemoConfig)
                                                if field.name != "architecture")
@@ -215,7 +229,14 @@ BAD_VALUES = [
     ("model.pyramid.width", [0, 254, 2.5]),
     ("model.pyramid.position_weight", [-0.1, math.nan, True]),
     ("model.pyramid.position_base", [0, math.inf]),
-    ("model.decoder.blocks_per_stage", [0, 1.5]),
+    ("model.decoder.decoder_depth", [4, None, {"T4": 4, "T3": 8, "T2": 4}, {"T4": 4, "T3": 0, "T2": 4, "T1": 4},
+                                     {"T4": 4, "T3": 8, "T2": 4, "T1": 4, "T0": 4},
+                                     {"T4": 4, "T3": 8.0, "T2": 4, "T1": True}]),
+    ("model.decoder.attention_dim", [512, {"T4": 256, "T3": 512, "T2": 512, "T1": 0},
+                                     {"T4": 256, "T3": 500, "T2": 512, "T1": 512}]),  # 500: not whole 32-wide heads
+    # T1's map has a cell every 4 pixels, T3's every 8; a token is a whole number of cells and at most a patch.
+    ("model.decoder.target_token_px", [8, {"T4": 16, "T3": 8, "T2": 8, "T1": 2}, {"T4": 16, "T3": 4, "T2": 8, "T1": 8},
+                                       {"T4": 32, "T3": 8, "T2": 8, "T1": 8}, {"T4": 16, "T3": 8, "T2": 12, "T1": 8}]),
     ("model.decoder.heads", [0, 3, 2.0]),
     ("model.decoder.mlp_ratio", [0]),
     ("model.decoder.condition_width", [0, -1]),
@@ -233,8 +254,8 @@ def test_values_out_of_range_are_refused_with_the_settings_name(tmp_path, name, 
 
 @pytest.mark.parametrize("fusion", SOURCE_FUSIONS)
 def test_the_source_fusion_takes_either_trained_value(tmp_path, fusion):
-    """model.decoder.source_fusion selects the decoder's source fusion: source_sample (the released weights) or
-    source_map_rcu (weights trained with a residual convolution of each source map)."""
+    """model.decoder.source_fusion selects the decoder's source fusion: source_sample (the fine-tuned checkpoint) or
+    source_map_rcu (the benchmark checkpoint, trained with a residual convolution of each source map)."""
     config = load_demo_config(write(tmp_path, f"model:\n  decoder:\n    source_fusion: {fusion}\n"))
     assert config == DemoConfig(architecture=dataclasses.replace(NexusConfig(), source_fusion=fusion))
     assert config.architecture.source_fusion == fusion

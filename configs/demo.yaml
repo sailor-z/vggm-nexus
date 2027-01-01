@@ -10,10 +10,10 @@ input:
 model:
   weights: null               # a local weights file, or a folder holding checkpoint-512-finetune.safetensors;
                               # null: download checkpoint-512-finetune.safetensors from Hugging Face
-  # The architecture: the model is built from the values below. The released weights were trained with them and
-  # load only with them; another value stops the demos with a message naming it. decoder.source_fusion names the
-  # fusion that the weights were trained with. The decoder's point-to-patch tree (per root 1, 3 x 3 and 7 x 7
-  # nodes, a 3 x 3 pixel readout per leaf, a 15 x 15 pixel footprint) is fixed.
+  # The architecture: the model is built from the values below. checkpoint-512-finetune was trained with them and
+  # loads only with them; another value stops the demos with a message naming it. checkpoint-512-benchmark has
+  # another decoder: configs/benchmark.yaml. The decoder's point-to-patch tree (per root 1, 3 x 3 and 7 x 7 nodes,
+  # a 3 x 3 pixel readout per leaf, a 15 x 15 pixel footprint) is fixed.
   max_frames: 64              # most frames in one clip
   backbone:                   # VGGT-Omega: alternating frame and inter-frame attention over DINOv3 ViT-L/16 patches
     patch_size: 16            # pixels per patch side; image sides are multiples of it
@@ -34,20 +34,21 @@ model:
     mlp_ratio: 4
   pyramid:                    # each frame's four-level feature maps, which the decoder reads
     channels: [256, 512, 1024, 1024]  # of the four levels' projections; multiples of 4
-    width: 256                # of the maps, and of every decoder layer; a multiple of 4
+    width: 256                # of the maps, and of the features between the decoder's layers; a multiple of 4
     position_weight: 0.1      # weight of the sinusoidal position embedding added to each level
     position_base: 100        # base of its frequencies
-  decoder:                    # each root's tree, attending at every level to the target frame's maps
-    blocks_per_stage: 4       # attention blocks per level
-    heads: 8
-    mlp_ratio: 4
+  decoder:                    # each root's tree, attending at every level (T4 coarse to T1 fine) to the target frame
+    decoder_depth: {T4: 4, T3: 8, T2: 4, T1: 4}            # attention blocks
+    attention_dim: {T4: 256, T3: 512, T2: 512, T1: 512}    # width of the queries, keys and values
+    target_token_px: {T4: 16, T3: 8, T2: 8, T1: 8}         # pixels per side of the target frame's tokens
+    heads: 8                  # at attention_dim 256; a wider attention has more heads of the same width
+    mlp_ratio: 4              # MLP width / attention_dim
     condition_width: 256      # of the camera-pair condition that modulates the keys and values
     position_weight: 0.1      # weight of the readout's sinusoidal position embedding of each leaf
     position_base: 100        # base of its frequencies
     source_fusion: source_sample  # what each node takes of the source frame's map of its level: source_sample,
-                              # a sample of the map (checkpoint-512-finetune); source_map_rcu, a sample
-                              # of the map after a residual unit of two 3 x 3 convolutions
-                              # (checkpoint-512-benchmark)
+                              # a sample of the map; source_map_rcu, a sample of the map after a residual unit
+                              # of two 3 x 3 convolutions
 
 decoding:
   dense_stride: 15            # pixels between the decoded 15 x 15 px patches, 1 to 15: speed against smoothness.

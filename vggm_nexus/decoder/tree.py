@@ -12,8 +12,6 @@ from torch import nn
 
 from vggm_nexus.pyramid import ResidualConvUnit
 
-STAGES = ("T4", "T3", "T2", "T1")
-STAGE_SCALE = {"T4": 1, "T3": 2, "T2": 4, "T1": 4}  # pyramid resolution relative to the patch grid
 UPSAMPLED_SIDES = {"T3": 1, "T2": 3}  # T4 -> T3 and T3 -> T2 expand each root's node grid 1 -> 3 -> 7 per side
 LEAF_SIDE = 7
 FOOTPRINT = 15  # the root's pixel footprint per side

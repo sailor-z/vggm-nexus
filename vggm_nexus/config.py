@@ -1,8 +1,9 @@
-"""The model's architecture: NexusConfig. The model is built from it; its defaults are the architecture of the released
-weights, which load only with them (weights.check_architecture). configs/demo.yaml writes every value out in its model
-section, under the names ARCHITECTURE gives."""
+"""The model's architecture: NexusConfig. The model is built from it; its defaults are the architecture of the
+fine-tuned checkpoint. Each released checkpoint loads only with its own (weights.ARCHITECTURES). configs/demo.yaml
+writes every value out in its model section, under the names ARCHITECTURE gives."""
 import math
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from numbers import Integral, Real
 
 # The settings file's name of each field, in the file's order.
@@ -27,7 +28,9 @@ ARCHITECTURE = {
     "model.pyramid.width": "features",
     "model.pyramid.position_weight": "pyramid_position_weight",
     "model.pyramid.position_base": "pyramid_position_base",
-    "model.decoder.blocks_per_stage": "decoder_blocks",
+    "model.decoder.decoder_depth": "decoder_depth",
+    "model.decoder.attention_dim": "attention_dim",
+    "model.decoder.target_token_px": "target_token_px",
     "model.decoder.heads": "decoder_heads",
     "model.decoder.mlp_ratio": "decoder_mlp_ratio",
     "model.decoder.condition_width": "condition_dim",
@@ -37,6 +40,8 @@ ARCHITECTURE = {
 }
 NAMES = {field: name for name, field in ARCHITECTURE.items()}  # field -> name in the settings file
 PYRAMID_LEVELS = 4  # the feature pyramid's levels, each built from one kept backbone layer
+STAGES = ("T4", "T3", "T2", "T1")  # the decoder's stages, one per level, coarse to fine
+STAGE_SCALE = {"T4": 1, "T3": 2, "T2": 4, "T1": 4}  # resolution of each stage's maps relative to the patch grid
 # How a tree node reads the source frame's map of its level: one sample of the map, or one sample of the map after a
 # residual unit of two 3x3 convolutions. Weights are trained with one of them.
 SOURCE_FUSIONS = ("source_sample", "source_map_rcu")
@@ -44,7 +49,7 @@ SOURCE_FUSIONS = ("source_sample", "source_map_rcu")
 
 @dataclass(frozen=True)
 class NexusConfig:
-    """The model's architecture; the defaults are the released weights'. Each value is checked; a wrong one raises
+    """The model's architecture; the defaults are the fine-tuned checkpoint's. Each value is checked; a wrong one raises
     ValueError naming it as the settings file does. Lists are kept as tuples."""
 
     # Most frames in one clip.
@@ -70,13 +75,18 @@ class NexusConfig:
     camera_mlp_ratio: int = 4
     # Feature pyramid.
     pyramid_channels: tuple[int, ...] = (256, 512, 1024, 1024)  # of the four levels' projections
-    features: int = 256  # width of the pyramid's maps and of every decoder layer
+    features: int = 256  # width of the pyramid's maps and of the features between the decoder's layers
     pyramid_position_weight: float = 0.1  # weight of the sinusoidal position embedding added to each level
     pyramid_position_base: float = 100  # base of its frequencies
     # Decoder.
-    decoder_blocks: int = 4  # attention blocks per pyramid stage
-    decoder_heads: int = 8
-    decoder_mlp_ratio: int = 4
+    decoder_depth: Mapping[str, int] = field(  # attention blocks of each stage
+        default_factory=lambda: {"T4": 4, "T3": 8, "T2": 4, "T1": 4})
+    attention_dim: Mapping[str, int] = field(  # width of each stage's queries, keys and values
+        default_factory=lambda: {"T4": 256, "T3": 512, "T2": 512, "T1": 512})
+    target_token_px: Mapping[str, int] = field(  # side in pixels of the target frame's tokens that each stage reads
+        default_factory=lambda: {"T4": 16, "T3": 8, "T2": 8, "T1": 8})
+    decoder_heads: int = 8  # of an attention as wide as the features; a wider one has more heads of the same width
+    decoder_mlp_ratio: int = 4  # MLP width / attention_dim
     condition_dim: int = 256  # width of the camera-pair condition that modulates the keys and values
     decoder_position_weight: float = 0.1  # weight of the readout's sinusoidal position embedding of each leaf
     decoder_position_base: float = 100  # base of its frequencies
@@ -84,7 +94,7 @@ class NexusConfig:
 
     def __post_init__(self) -> None:
         for field in ("max_frames", "patch_size", "embed_dim", "encoder_depth", "depth", "mlp_ratio", "camera_depth",
-                      "camera_mlp_ratio", "decoder_blocks", "decoder_mlp_ratio", "condition_dim"):
+                      "camera_mlp_ratio", "decoder_mlp_ratio", "condition_dim"):
             self._integer(field, "a positive integer", lambda value: value >= 1)
         for field in ("storage_tokens", "register_tokens"):
             self._integer(field, "an integer of at least 0", lambda value: value >= 0)
@@ -108,6 +118,13 @@ class NexusConfig:
         self._integer("features", "a positive multiple of 4", lambda value: value >= 1 and value % 4 == 0)
         self._integer("decoder_heads", f"a positive integer that divides {NAMES['features']} ({self.features})",
                       lambda value: value >= 1 and self.features % value == 0)
+        self._stages("decoder_depth", "a positive integer", lambda value, stage: value >= 1)
+        head = self.features // self.decoder_heads
+        self._stages("attention_dim", f"a positive multiple of the heads' width ({head})",
+                     lambda value, stage: value >= 1 and value % head == 0)
+        self._stages("target_token_px", f"a divisor of {NAMES['patch_size']} ({self.patch_size}) and a multiple of the "
+                     "pixels per cell of the stage's map", lambda value, stage: value >= 1
+                     and self.patch_size % value == 0 and value * STAGE_SCALE[stage] % self.patch_size == 0)
         for field in ("pyramid_position_weight", "decoder_position_weight"):
             self._number(field, "a finite number of at least 0", lambda value: value >= 0)
         for field in ("rope_base", "pyramid_position_base", "decoder_position_base"):
@@ -121,6 +138,15 @@ class NexusConfig:
         if not _is_integer(value) or not in_range(value):
             raise ValueError(f"{NAMES[field]} must be {wanted}, got {value!r}")
         object.__setattr__(self, field, int(value))
+
+    def _stages(self, field, wanted, in_range):
+        """One integer for each of the decoder's stages."""
+        value = getattr(self, field)
+        if (not isinstance(value, Mapping) or set(value) != set(STAGES)
+                or not all(_is_integer(value[stage]) and in_range(value[stage], stage) for stage in STAGES)):
+            raise ValueError(f"{NAMES[field]} must be a mapping of {', '.join(STAGES)}, each to {wanted}, got "
+                             f"{value!r}")
+        object.__setattr__(self, field, {stage: int(value[stage]) for stage in STAGES})
 
     def _number(self, field, wanted, in_range):
         value = getattr(self, field)

@@ -1,0 +1,9 @@
+# The settings of checkpoint-512-benchmark.safetensors: the decoder it was trained with. Every other setting takes its
+# default, the value shown in configs/demo.yaml.
+
+model:
+  decoder:
+    decoder_depth: {T4: 4, T3: 4, T2: 4, T1: 4}
+    attention_dim: {T4: 256, T3: 256, T2: 256, T1: 256}
+    target_token_px: {T4: 16, T3: 8, T2: 4, T1: 4}
+    source_fusion: source_map_rcu

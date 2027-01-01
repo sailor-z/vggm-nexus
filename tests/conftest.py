@@ -13,7 +13,9 @@ TINY = NexusConfig(max_frames=8, patch_size=16, embed_dim=64, encoder_depth=2, e
                    depth=4, heads=2, register_tokens=3, register_attention_blocks=(1,), mlp_ratio=2, rope_base=50,
                    intermediate_layers=(0, 1, 2, 3), camera_depth=1, camera_heads=4, camera_mlp_ratio=3,
                    pyramid_channels=(8, 16, 32, 32), features=16, pyramid_position_weight=0.2,
-                   pyramid_position_base=10, decoder_blocks=1, decoder_heads=2, decoder_mlp_ratio=3,
+                   pyramid_position_base=10, decoder_depth={"T4": 1, "T3": 2, "T2": 3, "T1": 1},
+                   attention_dim={"T4": 16, "T3": 24, "T2": 32, "T1": 16},
+                   target_token_px={"T4": 16, "T3": 16, "T2": 4, "T1": 16}, decoder_heads=2, decoder_mlp_ratio=3,
                    condition_dim=8, decoder_position_weight=0.2, decoder_position_base=10)
 
 

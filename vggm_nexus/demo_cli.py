@@ -92,7 +92,7 @@ def parse_args(argv=None, *, script: str, description: str, config: Path):
 
 def settings(args) -> DemoConfig:
     """The run's settings: the settings file's (args.config), with the options given on the command line instead. An
-    architecture other than the released weights' is refused here, before any work."""
+    architecture other than a released checkpoint's is refused here, before any work."""
     chosen = load_demo_config(args.config)
     given = {name: getattr(args, name) for name in OVERRIDES if getattr(args, name) is not None}
     chosen = dataclasses.replace(chosen, **given)

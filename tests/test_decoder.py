@@ -3,6 +3,7 @@ the parameter layout, the context, the geometry, the merge, the slot bias and th
 import dataclasses
 import inspect
 import math
+import types
 
 import pytest
 import torch
@@ -18,10 +19,12 @@ from vggm_nexus.decoder.geometry import (
     RAY_OFFSET_THRESHOLD, SURFACE_GATE, apply_slot_bias, merge_candidates, root_axis, slot_bias, threshold_ray_offsets,
 )
 from vggm_nexus.decoder.tree import CANDIDATE_OFFSETS, CANDIDATE_SLOTS
+from vggm_nexus.weights import ARCHITECTURES, BENCHMARK_FILE, WEIGHTS_FILE
 
 STRIDES = {"T4": 16, "T3": 8, "T2": 4, "T1": 4}
 FUSED = ("T3", "T2", "T1")  # the stages whose nodes are fused with the source frame's map
 SOURCE_MAP = dataclasses.replace(NexusConfig(), source_fusion="source_map_rcu")
+TRAINED_VALUES = 33_635_629  # of the fine-tuned checkpoint's decoder as trained
 
 
 @pytest.fixture(scope="module")
@@ -78,14 +81,49 @@ def test_parameter_layout(decoder):
     assert set(decoder.fusion_blocks) == {"T3", "T2", "T1"}
     assert set(decoder.upsamplers) == {"T3", "T2"}
     assert {stage: len(blocks) for stage, blocks in decoder.stage_attention_blocks.items()} == {
-        "T4": 4, "T3": 4, "T2": 4, "T1": 4}
+        "T4": 4, "T3": 8, "T2": 4, "T1": 4}
     # Offsets (2), log depth and confidence, nine pixel-shuffle slots each; no visibility channel.
     assert decoder.head.output_projection.weight.shape == (36, 256, 1, 1)
     assert decoder.head.output_projection.bias.shape == (36,)
     assert set(decoder.state_dict()) == names  # no buffers
-    # 17,334,573 values with a 45-row head and attention key biases, less the 9 visibility rows (9 x 257) and the 16
-    # key biases (16 x 256) that the decoder does without.
-    assert sum(parameter.numel() for parameter in decoder.parameters()) == 17_334_573 - 9 * 257 - 16 * 256
+    # The trained decoder's values, less the head's 9 visibility rows (9 x 257) and the attention key biases (4 blocks
+    # at T4, 256 wide; 16 at T3, T2 and T1, 512 wide) that this one does without.
+    assert sum(parameter.numel() for parameter in decoder.parameters()) == (
+        TRAINED_VALUES - 9 * 257 - 4 * 256 - 16 * 512)
+
+
+@pytest.mark.parametrize("name", [WEIGHTS_FILE, BENCHMARK_FILE])
+def test_each_stage_has_its_blocks_and_attention_width(name):
+    """model.decoder.decoder_depth and attention_dim: a stage's blocks, and the width of their queries, keys and values
+    (heads of 32) and, four times that, of their MLPs; the features between the blocks stay 256 wide."""
+    config = ARCHITECTURES[name]
+    with torch.device("meta"):
+        decoder = Decoder(config)
+    for stage, blocks in decoder.stage_attention_blocks.items():
+        assert len(blocks) == config.decoder_depth[stage]
+        width = config.attention_dim[stage]
+        for block in blocks:
+            shapes = {name: tuple(value.shape) for name, value in block.named_parameters()}
+            assert shapes["attn.in_proj_weight"] == (3 * width, 256) and shapes["attn.out_proj.weight"] == (256, width)
+            assert shapes["mlp.0.weight"] == (4 * width, 256) and shapes["mlp.2.weight"] == (256, 4 * width)
+            assert block.attn.num_heads == width // 32
+
+
+@pytest.mark.parametrize("name", [WEIGHTS_FILE, BENCHMARK_FILE])
+def test_target_tokens_are_the_means_of_their_pixels_cells(name):
+    """model.decoder.target_token_px: the attention memory of a target frame holds, row by row, the mean of each
+    token's square of map cells."""
+    config = ARCHITECTURES[name]
+    with torch.device("meta"):
+        decoder = Decoder(config)
+    pyramid = {stage: maps[0] for stage, maps in make_inputs(3, seed=15)[0].items()}
+    context = types.SimpleNamespace(pyramid=pyramid)
+    memories = decoder._target_memories(context, torch.tensor([2, 0]))
+    for stage, maps in pyramid.items():
+        cells = config.target_token_px[stage] // STRIDES[stage]
+        tokens = [maps[frame, :, y:y + cells, x:x + cells].mean((1, 2)) for frame in (2, 0)
+                  for y in range(0, maps.shape[2], cells) for x in range(0, maps.shape[3], cells)]
+        torch.testing.assert_close(memories[stage].flatten(0, 1), torch.stack(tokens))
 
 
 def test_source_map_fusion_adds_a_residual_unit_per_fused_stage(decoder, source_map_decoder):
@@ -150,8 +188,8 @@ def test_a_zero_source_convolution_decodes_as_source_sample(gpu_decoder):
 
 
 @needs_cuda
-def test_every_source_convolution_parameter_gets_a_gradient(randomize, projection_loss):
-    decoder = randomize(Decoder(SOURCE_MAP), seed=3).eval().cuda()
+def test_every_parameter_of_the_benchmark_decoder_gets_a_gradient(randomize, projection_loss):
+    decoder = randomize(Decoder(ARCHITECTURES[BENCHMARK_FILE]), seed=3).eval().cuda()
     pyramid, intrinsics, tokens = make_inputs(3, seed=12, device="cuda")
     out = decoder.decode_dense(decoder.prepare_context(pyramid, intrinsics, tokens), 0, [0, 1, 2])
     projection_loss([out["points"].cpu(), out["conf"].cpu()]).backward()
@@ -162,13 +200,14 @@ def test_every_source_convolution_parameter_gets_a_gradient(randomize, projectio
 
 def test_attention_has_no_key_bias(decoder):
     for stage, blocks in decoder.stage_attention_blocks.items():
+        width = 256 if stage == "T4" else 512
         for block in blocks:
             shapes = {name: tuple(value.shape) for name, value in block.attn.named_parameters()}
-            assert shapes == {"in_proj_weight": (768, 256), "q_bias": (256,), "v_bias": (256,),
-                              "out_proj.weight": (256, 256), "out_proj.bias": (256,)}, stage
+            assert shapes == {"in_proj_weight": (3 * width, 256), "q_bias": (width,), "v_bias": (width,),
+                              "out_proj.weight": (256, width), "out_proj.bias": (256,)}, stage
     names = [name for name, _ in decoder.named_parameters()]
     assert not [name for name in names if "in_proj_bias" in name or "k_bias" in name or "key" in name]
-    assert not [name for name, value in decoder.named_parameters() if value.shape == (768,)]
+    assert not [name for name, value in decoder.named_parameters() if value.shape in ((768,), (1536,))]
 
 
 def test_one_attention_path(decoder):

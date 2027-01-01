@@ -1,7 +1,7 @@
 """Camera-pair conditioning and packed cross-attention of tree nodes to their target frame.
 
-Each attention block attends a variable number of tree nodes per target frame (a packed segment) to that frame's
-whole feature map. The memory, not the query, carries the camera pair: it is layer-normalised and modulated by
+Each attention block attends a variable number of tree nodes per target frame (a packed segment) to the tokens of that
+frame's whole feature map. The memory, not the query, carries the camera pair: it is layer-normalised and modulated by
 (1 + gamma, beta) computed from the (source, target) camera-pair condition of the segment.
 
 The attention is PyTorch's native variable-length attention (torch.nn.attention.varlen, PyTorch 2.13) on a CUDA GPU
@@ -82,31 +82,34 @@ class MultiheadProjections(nn.Module):
     """The Q/K/V input projection (packed weight rows: query, key, value, as nn.MultiheadAttention's in_proj_weight)
     and the output projection.
 
+    The queries, keys and values are attention_dim wide, the features dim; num_heads heads share attention_dim.
     Only the query and value projections have a bias. A key bias adds q.b to every logit of a query alike, which the
     softmax removes, so the model has none.
     """
 
-    def __init__(self, dim: int, num_heads: int) -> None:
+    def __init__(self, dim: int, attention_dim: int, num_heads: int) -> None:
         super().__init__()
         self.num_heads = num_heads
-        self.in_proj_weight = nn.Parameter(torch.empty(3 * dim, dim))
-        self.q_bias = nn.Parameter(torch.zeros(dim))
-        self.v_bias = nn.Parameter(torch.zeros(dim))
-        self.out_proj = nn.Linear(dim, dim)
+        self.in_proj_weight = nn.Parameter(torch.empty(3 * attention_dim, dim))
+        self.q_bias = nn.Parameter(torch.zeros(attention_dim))
+        self.v_bias = nn.Parameter(torch.zeros(attention_dim))
+        self.out_proj = nn.Linear(attention_dim, dim)
         nn.init.xavier_uniform_(self.in_proj_weight)
         nn.init.zeros_(self.out_proj.bias)
 
 
 class CameraKVAttentionBlock(nn.Module):
-    """Cross-attention with camera-pair AdaLN on the keys and values, then an MLP; both residual with LayerScale."""
+    """Cross-attention with camera-pair AdaLN on the keys and values, then an MLP; both residual with LayerScale.
 
-    def __init__(self, dim: int, num_heads: int, condition_dim: int, mlp_ratio: int) -> None:
+    dim: width of the features; attention_dim: of the queries, keys and values; the MLP is mlp_ratio times as wide."""
+
+    def __init__(self, dim: int, attention_dim: int, num_heads: int, condition_dim: int, mlp_ratio: int) -> None:
         super().__init__()
         self.norm_q = nn.LayerNorm(dim)
         self.norm_m = nn.LayerNorm(dim)
-        self.attn = MultiheadProjections(dim, num_heads)
+        self.attn = MultiheadProjections(dim, attention_dim, num_heads)
         self.norm_ffn = nn.LayerNorm(dim)
-        hidden_dim = mlp_ratio * dim
+        hidden_dim = mlp_ratio * attention_dim
         self.mlp = nn.Sequential(nn.Linear(dim, hidden_dim), nn.GELU(), nn.Linear(hidden_dim, dim))
         self.condition_modulation = nn.Linear(condition_dim, 2 * dim)
         self.ls1 = LayerScale(dim)
@@ -119,7 +122,7 @@ class CameraKVAttentionBlock(nn.Module):
         queries cu_queries[g]:cu_queries[g+1] and attends memory[memory_index[g]] modulated by conditions[g].
         """
         memory_index, conditions, cu_queries, max_queries = segments
-        dim, heads = queries.shape[-1], self.attn.num_heads
+        width, heads = self.attn.q_bias.shape[0], self.attn.num_heads
         normalized_queries = self.norm_q(queries)
         normalized_memory = self.norm_m(memory.index_select(0, memory_index))
         modulation = self.condition_modulation(conditions.to(self.condition_modulation.weight.dtype)).to(memory.dtype)
@@ -130,15 +133,15 @@ class CameraKVAttentionBlock(nn.Module):
         memory_length = memory.shape[1]
         cu_memory = torch.arange(memory_index.numel() + 1, dtype=torch.int32, device=memory.device) * memory_length
         with _bf16(queries):
-            q = F.linear(normalized_queries, weight[:dim], self.attn.q_bias)
+            q = F.linear(normalized_queries, weight[:width], self.attn.q_bias)
             # Keys and values in one product, as the model was trained; the keys' bias part is zero.
-            kv = F.linear(normalized_memory.flatten(0, 1), weight[dim:], torch.cat((torch.zeros_like(v_bias), v_bias)))
+            kv = F.linear(normalized_memory.flatten(0, 1), weight[width:],
+                          torch.cat((torch.zeros_like(v_bias), v_bias)))
             k, v = kv.chunk(2, dim=-1)
-            head_dim = dim // heads
-            q, k, v = (value.reshape(-1, heads, head_dim) for value in (q, k, v))
+            q, k, v = (value.reshape(-1, heads, width // heads) for value in (q, k, v))
             attended = packed_attention(q.to(v.dtype), k.to(v.dtype), v, cu_queries, cu_memory,
                                         max_queries, memory_length)
-            attention = self.attn.out_proj(attended.reshape(-1, dim))
+            attention = self.attn.out_proj(attended.reshape(-1, width))
         attention = attention.to(queries.dtype)
         queries = queries + self.ls1(attention)
         normalized_ffn = self.norm_ffn(queries)

@@ -14,10 +14,14 @@ from safetensors.torch import save_file
 from conftest import TINY, needs_cuda
 from vggm_nexus import NexusConfig, NexusModel, load_weights
 from vggm_nexus.decoder import source_to_reference_camera
-from vggm_nexus.weights import HF_REPOSITORY, VERSION, WEIGHTS_FILE, check_architecture, check_weights, weights_file
+from vggm_nexus.weights import (
+    ARCHITECTURES, BENCHMARK_FILE, HF_REPOSITORY, VERSION, WEIGHTS_FILE, check_architecture, check_weights,
+    weights_file,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 STAGES = ("T4", "T3", "T2", "T1")
+TRAINED_VALUES = 1_177_443_640  # of the fine-tuned checkpoint as trained
 
 
 @pytest.fixture(scope="module")
@@ -47,28 +51,31 @@ def released_outputs(model, images):
 def test_model_holds_the_four_modules_and_parameters_only(model):
     assert [name for name, _ in model.named_children()] == ["backbone", "pyramid", "camera_head", "decoder"]
     assert set(model.state_dict()) == {name for name, _ in model.named_parameters()}  # constants are not weights
-    # The training model's 1,161,142,584 parameters without mask_token (1024), the 16 decoder key biases (16 x 256),
-    # the head's 9 visibility rows (9 x 257) and the masked key biases of the 72 backbone and 4 camera-head blocks.
+    # The training model's parameters without mask_token (1024), the decoder's key biases (4 blocks at T4, 256 wide; 16
+    # at T3, T2 and T1, 512 wide), the head's 9 visibility rows (9 x 257) and the masked key biases of the 72 backbone
+    # and 4 camera-head blocks.
     assert sum(parameter.numel() for parameter in model.parameters()) == (
-        1_161_142_584 - 1024 - 16 * 256 - 9 * 257 - (72 * 1024 + 4 * 2048))
+        TRAINED_VALUES - 1024 - 4 * 256 - 16 * 512 - 9 * 257 - (72 * 1024 + 4 * 2048))
 
 
 def test_no_parameter_is_multiplied_by_a_constant_mask(model):
     """No module holds a bias mask, and every packed query/key/value projection has exactly a query and a value
-    bias: 24 DINOv3, 24 frame and 24 inter-frame blocks, 4 camera-head blocks and 16 decoder blocks."""
+    bias: 24 DINOv3, 24 frame and 24 inter-frame blocks, 4 camera-head blocks and 20 decoder blocks."""
     assert not any(hasattr(module, "bias_mask") for module in model.modules())
     assert {name.rsplit(".", 1)[-1] for name, _ in model.named_buffers()} == {"_resnet_mean", "_resnet_std", "periods"}
     projections = {}
     for name, module in model.named_modules():
         own = {key: tuple(value.shape) for key, value in module.named_parameters(recurse=False)}
-        packed = [shape for shape in own.values() if len(shape) == 2 and shape[0] == 3 * shape[1]]
+        packed = [shape for shape in own.values() if len(shape) == 2 and shape[0] in (3 * shape[1], 6 * shape[1])]
         if packed or "q_bias" in own or "v_bias" in own:
             projections[name] = own
-    assert len(projections) == 24 + 24 + 24 + 4 + 16
+    assert len(projections) == 24 + 24 + 24 + 4 + 20
     for name, own in projections.items():
         weight = "weight" if "weight" in own else "in_proj_weight"
         dim = own[weight][1]
-        assert own == {weight: (3 * dim, dim), "q_bias": (dim,), "v_bias": (dim,)}, name
+        width = 2 * dim if name.startswith(tuple(f"decoder.stage_attention_blocks.T{level}." for level in (3, 2, 1))
+                                           ) else dim  # of the queries, keys and values
+        assert own == {weight: (3 * width, dim), "q_bias": (width,), "v_bias": (width,)}, name
     assert not [name for name, _ in model.named_parameters() if name.endswith(("qkv.bias", "in_proj_bias"))]
 
 
@@ -130,8 +137,12 @@ def test_the_model_is_built_from_its_architecture_settings():
         (8, 128), (16, 128), (32, 128), (32, 128)]
     assert shapes["pyramid.scratch.layer4_rn.weight"][:2] == (16, 32)
     decoder = model.decoder
-    assert all(len(blocks) == 1 and blocks[0].attn.num_heads == 2 for blocks in decoder.stage_attention_blocks.values())
+    assert [(len(blocks), blocks[0].attn.num_heads) for blocks in decoder.stage_attention_blocks.values()] == [
+        (1, 2), (2, 3), (3, 4), (1, 2)]
     assert shapes["decoder.stage_attention_blocks.T4.0.mlp.0.weight"] == (48, 16)
+    assert shapes["decoder.stage_attention_blocks.T3.1.mlp.0.weight"] == (72, 16)
+    assert shapes["decoder.stage_attention_blocks.T3.1.attn.in_proj_weight"] == (72, 16)
+    assert decoder.token_cells == {"T4": 1, "T3": 2, "T2": 1, "T1": 4}
     assert shapes["decoder.stage_attention_blocks.T1.0.condition_modulation.weight"] == (32, 8)
     assert shapes["decoder.camera_conditioner.frame_projection.1.weight"] == (8, 128)
     assert shapes["decoder.head.output_projection.weight"][:2] == (36, 16)
@@ -244,7 +255,6 @@ def test_weights_version():
 def test_check_weights_accepts_this_version(model):
     check_weights({"version": VERSION}, header(model))
     check_weights({"version": VERSION}, header(model), NexusConfig())
-    check_architecture(NexusConfig())
 
 
 @pytest.mark.parametrize("changes, names", [
@@ -253,14 +263,17 @@ def test_check_weights_accepts_this_version(model):
     (dict(depth=12, intermediate_layers=(2, 5, 8, 11), register_attention_blocks=(2, 6, 9)),
      ["model.backbone.depth is 12", "model.backbone.intermediate_layers is (2, 5, 8, 11)",
       "model.backbone.register_attention_blocks is (2, 6, 9)"]),
+    (dict(target_token_px={"T4": 16, "T3": 8, "T2": 4, "T1": 4}), ["model.decoder.target_token_px is {'T4': 16"]),
+    (dict(source_fusion="source_map_rcu"), ["model.decoder.source_fusion is source_map_rcu"]),
 ])
 def test_check_weights_refuses_another_architecture(model, changes, names):
-    """The released weights were trained with one architecture: any other value is refused, naming every setting that
-    differs and the weights' value, before the tensors are compared."""
+    """A released checkpoint loads only with the architecture it was trained with: another value is refused, naming
+    every setting that differs and the weights' value, before the tensors are compared. That holds for a mixture of the
+    two checkpoints' settings too."""
     config = dataclasses.replace(NexusConfig(), **changes)
     for check in (lambda: check_weights({"version": VERSION}, header(model), config),
                   lambda: check_architecture(config)):
-        with pytest.raises(ValueError, match=f"the weights {VERSION} were trained with another architecture") as error:
+        with pytest.raises(ValueError, match=f"{WEIGHTS_FILE} was trained with another architecture") as error:
             check()
         message = str(error.value)
         for name, field in zip(names, changes):
@@ -268,28 +281,15 @@ def test_check_weights_refuses_another_architecture(model, changes, names):
         assert "model.backbone.width" not in message  # unchanged settings are not named
 
 
-FUSIONS = ("source_sample", "source_map_rcu")
-
-
-@pytest.mark.parametrize("fusion", FUSIONS)
-def test_weights_of_either_source_fusion_are_accepted_with_their_setting(fusion):
-    """model.decoder.source_fusion names the fusion that the weights were trained with; either value is accepted."""
-    config = dataclasses.replace(NexusConfig(), source_fusion=fusion)
-    check_architecture(config)
+@pytest.mark.parametrize("name, other, settings", [(WEIGHTS_FILE, BENCHMARK_FILE, "configs/demo.yaml"),
+                                                   (BENCHMARK_FILE, WEIGHTS_FILE, "configs/benchmark.yaml")])
+def test_each_checkpoint_loads_with_its_own_architecture_only(name, other, settings):
+    """Given the other checkpoint's architecture, the loader names the settings file that the weights need."""
     with torch.device("meta"):
-        tensors = header(NexusModel(config))
-    check_weights({"version": VERSION}, tensors, config)
-
-
-@pytest.mark.parametrize("built, trained", [FUSIONS, FUSIONS[::-1]])
-def test_weights_of_the_other_source_fusion_are_refused_naming_the_setting(built, trained):
-    """A model of one source fusion refuses the weights of the other, naming the setting and the value they need."""
-    with torch.device("meta"):
-        tensors = header(NexusModel(dataclasses.replace(NexusConfig(), source_fusion=trained)))
-    config = dataclasses.replace(NexusConfig(), source_fusion=built)
-    with pytest.raises(ValueError, match=rf"set model\.decoder\.source_fusion: {trained}\b") as error:
-        check_weights({"version": VERSION}, tensors, config)
-    assert "source_rcu" in str(error.value)
+        tensors = header(NexusModel(ARCHITECTURES[name]))
+    check_weights({"version": VERSION}, tensors, ARCHITECTURES[name])
+    with pytest.raises(ValueError, match=f"the weights of {name}, which need the architecture settings of {settings}"):
+        check_weights({"version": VERSION}, tensors, ARCHITECTURES[other])
 
 
 def test_load_weights_refuses_another_architecture_before_reading_the_tensors(tmp_path):

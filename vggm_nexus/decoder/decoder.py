@@ -6,17 +6,18 @@ from dataclasses import dataclass
 from numbers import Integral, Real
 
 import torch
+import torch.nn.functional as F
 from torch import nn
 
-from vggm_nexus.config import NexusConfig
+from vggm_nexus.config import STAGE_SCALE, STAGES, NexusConfig
 from vggm_nexus.decoder.attention import CameraKVAttentionBlock, CameraPairConditioner, require_varlen
 from vggm_nexus.decoder.geometry import (
     RAY_OFFSET_THRESHOLD, SLOTS, SURFACE_GATE, apply_slot_bias, candidate_rays, grid_roots, inverse_intrinsics,
     merge_candidates, projection_deviations, ray_points, root_axis, slot_bias, threshold_ray_offsets,
 )
 from vggm_nexus.decoder.tree import (
-    CANDIDATE_SLOTS, FOOTPRINT, LEAF_SIDE, NODE_OFFSETS, ROOT_CANDIDATE, STAGE_SCALE, STAGES, UPSAMPLED_SIDES,
-    PixelShuffleHead, SourceMapFusion, SourceSampleFusion, candidate_uv, node_xy, sample_features,
+    CANDIDATE_SLOTS, FOOTPRINT, LEAF_SIDE, NODE_OFFSETS, ROOT_CANDIDATE, UPSAMPLED_SIDES, PixelShuffleHead,
+    SourceMapFusion, SourceSampleFusion, candidate_uv, node_xy, sample_features,
 )
 
 TARGET_CHUNK = 64  # target frames decoded together: every time of the longest clip
@@ -54,7 +55,8 @@ class Decoder(nn.Module):
     Each root's tree starts from the source frame's T4 feature at the root, expands 1 -> 3x3 -> 7x7 -> 7x7 nodes over
     the pyramid stages T4..T1, fuses each node with the source frame's map of its stage (or, with source_fusion
     source_map_rcu, with that map after a residual convolution unit), and attends at every stage
-    to the target frame's map of that stage, with keys and values conditioned on the (source, target) camera pair.
+    to the target frame's map of that stage, averaged to tokens of target_token_px pixels a side, with keys and values
+    conditioned on the (source, target) camera pair.
     A pixel-shuffle readout predicts, per pixel, a depth and a camera-plane offset from the pixel's source-camera ray.
 
     Decoding needs PyTorch 2.13 (torch.nn.attention.varlen) and a CUDA GPU; preparing the context does not.
@@ -63,15 +65,20 @@ class Decoder(nn.Module):
     def __init__(self, config: NexusConfig) -> None:
         super().__init__()
         self.stage_strides = {stage: config.patch_size / STAGE_SCALE[stage] for stage in STAGES}
-        self.features = features = config.features  # the pyramid's width, and every decoder layer's
+        # Cells of each stage's map per side of a target token.
+        self.token_cells = {stage: config.target_token_px[stage] * STAGE_SCALE[stage] // config.patch_size
+                            for stage in STAGES}
+        self.features = features = config.features  # width of the pyramid, and between the decoder's layers
         self.camera_token_dim = 2 * config.embed_dim  # backbone camera token width
         self.camera_conditioner = CameraPairConditioner(self.camera_token_dim, config.condition_dim)
         fusion = SourceMapFusion if config.source_fusion == "source_map_rcu" else SourceSampleFusion
         self.fusion_blocks = nn.ModuleDict({stage: fusion(features) for stage in STAGES[1:]})
+        head_dim = features // config.decoder_heads
         self.stage_attention_blocks = nn.ModuleDict({
-            stage: nn.ModuleList([CameraKVAttentionBlock(features, config.decoder_heads, config.condition_dim,
+            stage: nn.ModuleList([CameraKVAttentionBlock(features, config.attention_dim[stage],
+                                                         config.attention_dim[stage] // head_dim, config.condition_dim,
                                                          config.decoder_mlp_ratio)
-                                  for _ in range(config.decoder_blocks)])
+                                  for _ in range(config.decoder_depth[stage])])
             for stage in STAGES})
         self.head = PixelShuffleHead(features, position_weight=config.decoder_position_weight,
                                      position_base=config.decoder_position_base)
@@ -260,8 +267,10 @@ class Decoder(nn.Module):
         return merge_candidates(pair * height * width + uv[:, 1] * width + uv[:, 0], points, conf, gate)
 
     def _target_memories(self, context, target_idx):
-        """Per stage, each target frame's map as attention memory [K, h*w, C]."""
-        return {stage: context.pyramid[stage][target_idx].flatten(2).transpose(1, 2) for stage in STAGES}
+        """Per stage, each target frame's map as attention memory [K, tokens, C]: a token is the mean of a square of
+        token_cells x token_cells cells."""
+        return {stage: F.avg_pool2d(context.pyramid[stage][target_idx], cells).flatten(2).transpose(1, 2)
+                for stage, cells in self.token_cells.items()}
 
     def _decode_roots(self, context, sources, root_xy, clips, memories, pairs, threshold=RAY_OFFSET_THRESHOLD):
         """Decode roots [R], root r of frame sources[clips[r]] towards the target of clip clips[r] (clips sorted);

@@ -8,6 +8,7 @@ Project page: https://sailor-z.github.io/vggm-nexus/
 
 - [x] Inference code and demos
 - [x] Checkpoints
+- [x] Fine-tuned checkpoint for in-the-wild use and better visualization
 - [x] Evaluation code
 - [ ] Training code
 
@@ -26,7 +27,8 @@ pip install -r requirements.txt
 
 Both checkpoints are in [Sailorzc/vggm-nexus](https://huggingface.co/Sailorzc/vggm-nexus) on Hugging Face:
 
-- `checkpoint-512-finetune.safetensors`: the fine-tuned checkpoint, which the demos download by default;
+- `checkpoint-512-finetune.safetensors`: the fine-tuned checkpoint, for in-the-wild use and better visualization,
+  which the demos download by default;
 - `checkpoint-512-benchmark.safetensors`: the checkpoint used in the paper's experiments.
 
 ```bash
@@ -45,9 +47,8 @@ python demo_4d.py --input examples/train --output outputs/train --viewer
 python demo_multiview.py --input examples/facade --output outputs/facade --viewer
 
 # The benchmark checkpoint
-sed 's/source_fusion: source_sample/source_fusion: source_map_rcu/' configs/demo.yaml > benchmark.yaml
 python demo_4d.py --input examples/bike-packing --output outputs/bike-packing_benchmark \
-  --weights checkpoints/checkpoint-512-benchmark.safetensors --config benchmark.yaml
+  --weights checkpoints/checkpoint-512-benchmark.safetensors --config configs/benchmark.yaml
 ```
 
 The viewer opens at http://localhost:8080. `--help` lists all options.

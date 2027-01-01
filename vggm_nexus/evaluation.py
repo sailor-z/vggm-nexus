@@ -12,9 +12,9 @@ from safetensors import safe_open
 
 from vggm_nexus.config import NexusConfig
 from vggm_nexus.model import NexusModel
-from vggm_nexus.weights import SOURCE_UNIT, load_weights
+from vggm_nexus.weights import ARCHITECTURES, BENCHMARK_FILE, checkpoint_name, load_weights
 
-WEIGHTS = "checkpoints/checkpoint-512-benchmark.safetensors"  # the checkpoint of the paper's experiments
+WEIGHTS = f"checkpoints/{BENCHMARK_FILE}"  # the checkpoint of the paper's experiments
 
 
 def parse_args(argv: Sequence[str] | None, *, description: str, data: str, datasets: Sequence[str]):
@@ -54,10 +54,9 @@ def load_model(path: Path) -> NexusModel:
 
 
 def trained_config(path: Path) -> NexusConfig:
-    """The architecture of a released checkpoint: the two differ in their source fusion, which their tensors show."""
+    """The architecture of a released checkpoint, which its tensors' names show."""
     with safe_open(path, framework="pt") as weights:
-        has_unit = any(SOURCE_UNIT in name for name in weights.keys())
-    return NexusConfig(source_fusion="source_map_rcu" if has_unit else "source_sample")
+        return ARCHITECTURES[checkpoint_name(weights.keys())]
 
 
 def mean_scores(rows: list[dict[str, float]]) -> dict[str, float]:

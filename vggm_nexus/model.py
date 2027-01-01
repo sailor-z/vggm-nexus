@@ -27,7 +27,7 @@ class Context:
 
 
 class NexusModel(nn.Module):
-    """The model, built from an architecture (config; by default NexusConfig(), the released weights').
+    """The model, built from an architecture (config; by default NexusConfig(), the fine-tuned checkpoint's).
 
     encode(images) runs the backbone, the feature pyramid and the camera head once per clip; decoder.decode_dense
     then decodes any source frame's pixels at any target time.
